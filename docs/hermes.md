@@ -10,7 +10,13 @@ Hermes acts as a multi-provider inference gateway — it handles OAuth token lif
 docker build -f Dockerfile.hermes -t openab-hermes:latest .
 ```
 
-The image installs Hermes Agent via the official install script.
+The image pins the Hermes source archive and Python image by version and digest.
+Dependencies are built from the pinned source's `uv.lock` through the official PM
+builder, retaining the `all` extra and upstream's reviewed dependency overrides.
+To update Hermes, change `HERMES_COMMIT` and `HERMES_SHA256` together and rerun the
+Hermes compatibility smoke test; do not substitute a mutable installer checkout.
+These source pins replace the previous installer-only build arguments
+`HERMES_INSTALL_COMMIT` and `HERMES_INSTALL_SHA256`.
 
 ## Helm Install
 
