@@ -15,6 +15,7 @@ type CancelHandle = (
     String,
     Arc<AtomicU64>,
     PendingMap,
+    bool,
 );
 
 /// Combined state protected by a single lock to prevent deadlocks.
@@ -23,7 +24,8 @@ struct PoolState {
     /// Active connections: thread_key → AcpConnection handle.
     active: HashMap<String, Arc<Mutex<AcpConnection>>>,
     /// Lock-free side-channel handles:
-    /// thread_key -> (stdin, session_id, request_id_allocator, pending_registry).
+    /// thread_key -> (stdin, session_id, request_id_allocator, pending_registry,
+    ///                supports_mid_turn_prompt).
     /// Stored separately so cancel can work without locking the connection.
     cancel_handles: HashMap<String, CancelHandle>,
     /// Suspended sessions: thread_key → ACP sessionId.
@@ -238,6 +240,7 @@ impl SessionPool {
         let request_id_allocator = new_conn.request_id_allocator();
         let pending_handle = new_conn.pending_handle();
         let cancel_session_id = new_conn.acp_session_id.clone().unwrap_or_default();
+        let supports_mid_turn_prompt = new_conn.supports_mid_turn_prompt;
         let new_conn = Arc::new(Mutex::new(new_conn));
 
         let mut state = self.state.write().await;
@@ -301,6 +304,7 @@ impl SessionPool {
                     cancel_session_id,
                     request_id_allocator,
                     pending_handle,
+                    supports_mid_turn_prompt,
                 ),
             );
         }
@@ -368,7 +372,7 @@ impl SessionPool {
     /// Cancel the current in-flight operation for a session.
     /// Uses pre-stored cancel handles to avoid locking the connection (which is held during streaming).
     pub async fn cancel_session(&self, thread_id: &str) -> Result<()> {
-        let (stdin, session_id, _, _) = {
+        let (stdin, session_id, _, _, _) = {
             let state = self.state.read().await;
             state
                 .cancel_handles
@@ -396,8 +400,9 @@ impl SessionPool {
     /// lock-free `cancel_handles` path `cancel_session` uses. This lets a steer reach
     /// the agent while a turn is in flight — `with_connection` holds the per-connection
     /// `Mutex` for the entire turn, so the steer prompt cannot go through that path
-    /// concurrently. The patched codex-acp fork injects the prompt into the running
-    /// turn instead of starting a new one.
+    /// concurrently. Only agents advertising `agentCapabilities._meta.midTurnSteering`
+    /// may receive concurrent prompts. Otherwise the dispatcher buffers the input
+    /// for a normal turn, preserving both the original completion and the new reply.
     ///
     /// The request id is registered as silent pending so the agent's JSON-RPC
     /// response is consumed without being mistaken for the in-flight prompt's
@@ -408,7 +413,7 @@ impl SessionPool {
         thread_id: &str,
         content_blocks: &[crate::acp::ContentBlock],
     ) -> Result<()> {
-        let (stdin, session_id, next_id, pending) = {
+        let (stdin, session_id, next_id, pending, supports_mid_turn_prompt) = {
             let state = self.state.read().await;
             state
                 .cancel_handles
@@ -416,6 +421,11 @@ impl SessionPool {
                 .cloned()
                 .ok_or_else(|| anyhow!("no session for thread {thread_id}"))?
         };
+        if !supports_mid_turn_prompt {
+            return Err(anyhow!(
+                "agent does not support concurrent session/prompt; buffer input"
+            ));
+        }
         let request_id = next_id.fetch_add(1, Ordering::Relaxed);
         let prompt_json: Vec<serde_json::Value> =
             content_blocks.iter().map(|b| b.to_json()).collect();
@@ -480,7 +490,7 @@ impl SessionPool {
         // Send session/cancel via the lock-free stdin handle first.
         // This stops in-flight streaming even while with_connection() holds the
         // connection mutex, so the old process finishes promptly.
-        if let Some((stdin, session_id, _, _)) = {
+        if let Some((stdin, session_id, _, _, _)) = {
             let state = self.state.read().await;
             state.cancel_handles.get(thread_id).cloned()
         } {
@@ -674,7 +684,11 @@ while IFS= read -r line; do
   echo "$n $method" >> "$FAKE_DIR/log"
   case "$method" in
     initialize)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"fake"}}}\n' "$id" ;;
+      capability=""
+      if [ -n "$FAKE_MID_TURN_PROMPT" ]; then
+        capability=',"_meta":{"midTurnSteering":'"$FAKE_MID_TURN_PROMPT"'}'
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true%s},"_meta":{"steering":{"supported":true}},"agentInfo":{"name":"fake"}}}\n' "$id" "$capability" ;;
     session/load)
       case "$FAKE_LOAD" in
         ok) sid=saved-session; printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
@@ -685,6 +699,15 @@ while IFS= read -r line; do
       sid="fresh-$n"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid" ;;
     session/prompt)
+      if [ "$FAKE_HOLD_FIRST_PROMPT" = "yes" ] && [ ! -f "$FAKE_DIR/first-prompt" ]; then
+        touch "$FAKE_DIR/first-prompt"
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"first answer"}}}}\n' "$sid"
+        (
+          until [ -f "$FAKE_DIR/release" ]; do sleep 0.01; done
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+        ) &
+        continue
+      fi
       if [ "$FAKE_PROMPT_END" = "disconnect" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unfinished buffered output"}}}}\n' "$sid"
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","_meta":{"openai/codex-message-phase":"commentary"},"content":{"type":"text","text":"unsent commentary"}}}}\n' "$sid"
@@ -837,6 +860,98 @@ done
             agent_log(dir.path()),
             ["1 initialize", "1 session/load", "1 session/prompt"]
         );
+    }
+
+    #[cfg(unix)]
+    async fn concurrent_prompt_capability_case(capability: &str, expected: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[
+                ("FAKE_LOAD", "ok"),
+                ("FAKE_HOLD_FIRST_PROMPT", "yes"),
+                ("FAKE_MID_TURN_PROMPT", capability),
+            ],
+        );
+        pool.get_or_create(THREAD).await.unwrap();
+        let handle = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let mut conn = handle.lock().await;
+        let blocks = || vec![crate::acp::ContentBlock::Text { text: "hi".into() }];
+        let (mut rx, first_id) = conn.session_prompt(blocks()).await.unwrap();
+        let first_chunk = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            first_chunk
+                .params
+                .unwrap()
+                .pointer("/update/content/text")
+                .unwrap(),
+            "first answer"
+        );
+
+        // The original turn still owns the connection mutex. A capability check
+        // must neither wait on that lock nor send an unsupported second prompt.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            pool.steer_session(THREAD, &blocks()),
+        )
+        .await
+        .expect("steer must not wait on the active connection lock");
+        assert_eq!(result.is_ok(), expected);
+        if expected {
+            let steer_chunk = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                steer_chunk.id.is_none(),
+                "side response cannot finish the original turn"
+            );
+        }
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response.id,
+            Some(first_id),
+            "the original response must complete"
+        );
+        conn.prompt_done().await;
+        drop(conn);
+
+        // The dispatcher's buffered fallback gets a normal reply after the first
+        // response, rather than sending its request into an occupied prompt.
+        let (_, texts) = prompt_once(&pool).await;
+        assert_eq!(texts, ["answer from 1"]);
+        let prompt_count = agent_log(dir.path())
+            .iter()
+            .filter(|line| line.ends_with(" session/prompt"))
+            .count();
+        assert_eq!(prompt_count, if expected { 3 } else { 2 });
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn extension_only_steering_buffers_without_losing_prompt_completion() {
+        concurrent_prompt_capability_case("", false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_legacy_steering_keeps_original_completion() {
+        concurrent_prompt_capability_case("true", true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn false_or_malformed_steering_capability_cannot_enable_concurrent_prompt() {
+        for capability in ["false", "\"true\"", "null"] {
+            concurrent_prompt_capability_case(capability, false).await;
+        }
     }
 
     #[cfg(unix)]
