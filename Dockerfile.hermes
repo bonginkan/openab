@@ -54,3 +54,4 @@ HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
   CMD pgrep -x openab || exit 1
 ENTRYPOINT ["tini", "--"]
 CMD ["openab", "run", "-c", "/etc/openab/config.toml"]
+# Temporary CI trigger probe; removed after the Hermes workflow run is recorded.
