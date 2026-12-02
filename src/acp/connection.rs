@@ -120,6 +120,7 @@ pub struct AcpConnection {
     notify_tx: Arc<Mutex<Option<mpsc::UnboundedSender<JsonRpcMessage>>>>,
     pub acp_session_id: Option<String>,
     pub supports_load_session: bool,
+    pub supports_mid_turn_prompt: bool,
     pub config_options: Vec<ConfigOption>,
     pub last_active: Instant,
     pub session_reset: bool,
@@ -438,6 +439,7 @@ impl AcpConnection {
             notify_tx,
             acp_session_id: None,
             supports_load_session: false,
+            supports_mid_turn_prompt: false,
             config_options: Vec::new(),
             last_active: Instant::now(),
             session_reset: false,
@@ -506,6 +508,12 @@ impl AcpConnection {
             .and_then(|r| r.get("agentCapabilities"))
             .and_then(|c| c.get("loadSession"))
             .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        // The newer `_meta.steering.supported` capability describes a separate
+        // `_session/steering` RPC. It does not permit concurrent session/prompt.
+        self.supports_mid_turn_prompt = result
+            .and_then(|r| r.pointer("/agentCapabilities/_meta/midTurnSteering"))
+            .and_then(Value::as_bool)
             .unwrap_or(false);
         info!(
             agent = agent_name,

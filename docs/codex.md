@@ -55,6 +55,14 @@ Build it with `cargo build` in `/Users/thepioneer/Documents/GitHub/codex-acp`.
 Pair this with `[steering] immediate_steer = true` (see config-reference) so OpenAB
 forwards in-flight-arriving messages straight through as steer prompts.
 
+Concurrent prompts require the fork's initialize capability
+`agentCapabilities._meta.midTurnSteering = true`. Without that explicit
+capability, OpenAB buffers arrivals until the current reply finishes. This also
+applies to adapters advertising `_meta.steering.supported`: that capability is
+for the separate `_session/steering` extension, not concurrent `session/prompt`.
+Calling `session/prompt` concurrently on those adapters can replace the active
+turn's completion tracking and leave a non-streaming reply waiting indefinitely.
+
 ## Authentication
 
 ```bash

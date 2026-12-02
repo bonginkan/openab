@@ -2622,6 +2622,106 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn non_streaming_dispatcher_delivers_both_replies_when_steering_is_unsupported() {
+        use crate::dispatch::{BatchGrouping, BufferedMessage, Dispatcher};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::acp::pool::tests::fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_HOLD_FIRST_PROMPT", "yes")],
+        ));
+        let router = Arc::new(AdapterRouter::new(
+            pool.clone(),
+            Default::default(),
+            Default::default(),
+            TableMode::Off,
+            30,
+            Default::default(),
+            dir.path().to_string_lossy().into_owned(),
+        ));
+        let dispatcher = Dispatcher::with_idle_timeout(
+            router.clone(),
+            1,
+            24_000,
+            BatchGrouping::Thread,
+            Duration::from_secs(1),
+        )
+        .with_immediate_steer(true);
+        let adapter = Arc::new(RecordingAdapter::default());
+        let adapter_dyn: Arc<dyn ChatAdapter> = adapter.clone();
+        let channel = ChannelRef {
+            platform: "discord".into(),
+            channel_id: "thread".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let message = |prompt: &str| BufferedMessage {
+            sender_json: "{}".into(),
+            sender_name: "tester".into(),
+            prompt: prompt.into(),
+            extra_blocks: vec![],
+            trigger_msg: MessageRef {
+                channel: channel.clone(),
+                message_id: prompt.into(),
+            },
+            arrived_at: std::time::Instant::now(),
+            estimated_tokens: 1,
+            other_bot_present: false,
+            spool_id: None,
+        };
+        dispatcher
+            .submit(
+                "discord:thread".into(),
+                channel.clone(),
+                adapter_dyn.clone(),
+                message("first"),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !dir.path().join("first-prompt").exists() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        dispatcher
+            .submit(
+                "discord:thread".into(),
+                channel.clone(),
+                adapter_dyn,
+                message("second"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            adapter.sent.lock().await.is_empty(),
+            "an unfinished reply cannot be published"
+        );
+        assert!(router.pending_steer_separators.lock().await.is_empty());
+        std::fs::write(dir.path().join("release"), "").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if adapter.sent.lock().await.len() >= 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both non-streaming replies must reach the chat adapter");
+        assert_eq!(
+            adapter.sent.lock().await.as_slice(),
+            ["first answer", "answer from 1"]
+        );
+        dispatcher.shutdown();
+        pool.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn non_streaming_steer_keeps_checkpoint_and_final_without_prompt_replay() {
         let steer = "previous request that must not be echoed\n".repeat(100);
         for pending in [None, Some(steer.as_str())] {

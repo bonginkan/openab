@@ -168,8 +168,10 @@ impl Default for ContextRecoveryConfig {
 /// turn. The forwarded prompt is written via the lock-free stdin handle (the same
 /// path `/cancel` uses) so it reaches the agent while the running turn still holds
 /// the per-connection mutex. Requires an agent adapter that supports mid-turn
-/// steering — on agents that do not, the extra prompt is queued by the agent and
-/// handled after the current turn, which is harmless but not true steering.
+/// steering through concurrent `session/prompt`, advertised by
+/// `agentCapabilities._meta.midTurnSteering = true`. Other agents keep the input
+/// in the dispatcher's queue until the current turn completes. In particular,
+/// `_meta.steering.supported` advertises a different RPC and is not sufficient.
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct SteeringConfig {
     /// Forward an in-flight-arriving message immediately as a steer prompt instead
