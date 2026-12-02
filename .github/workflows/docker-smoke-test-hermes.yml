@@ -1,5 +1,4 @@
-# Informational compatibility check; policy approval is required before merging
-# the change that separates this from the regular agent smoke matrix.
+# Informational Hermes compatibility check.
 name: Hermes Compatibility Smoke Test
 
 on:
