@@ -1,7 +1,8 @@
 use crate::acp::protocol::ConfigOption;
 use crate::acp::ContentBlock;
 use crate::adapter::{
-    AdapterRouter, ChannelRef, ChatAdapter, MessageRef, OutboundAttachment, SenderContext,
+    AdapterRouter, ChannelRef, ChatAdapter, MessageRef, MonitorNotice, OutboundAttachment,
+    SenderContext,
 };
 use crate::bot_turns::{BotTurnTracker, TurnAction, TurnSeverity, BOT_TURN_LIMIT_WARNING_PREFIX};
 use crate::config::{AllowBots, AllowUsers, ContextRecoveryConfig, SttConfig};
@@ -581,6 +582,9 @@ impl EventHandler for Handler {
         let is_user_trigger = is_mentioned || is_reply_to_bot;
 
         // Bot message gating (from upstream #321)
+        // Set when a webhook post is admitted only through
+        // `trusted_webhook_application_ids`; such a post is a monitor notice.
+        let mut monitor_notice: Option<MonitorNotice> = None;
         if msg.author.bot {
             match self.allow_bot_messages {
                 AllowBots::Off => {
@@ -645,16 +649,25 @@ impl EventHandler for Handler {
                 }
             }
 
-            if !bot_author_trusted(
+            match bot_author_trust(
                 &self.trusted_bot_ids,
                 &self.trusted_webhook_application_ids,
                 msg.author.id.get(),
                 msg.webhook_id.map(|id| id.get()),
                 msg.application_id.map(|id| id.get()),
             ) {
-                tracing::debug!(bot_id = %msg.author.id, "bot not in trusted_bot_ids, ignoring");
-                audit.finish(IngressDecision::BotUntrusted);
-                return;
+                BotTrust::Listed => {}
+                BotTrust::MonitorNotice {
+                    webhook_id,
+                    application_id,
+                } => {
+                    monitor_notice = Some(MonitorNotice::new(webhook_id, application_id));
+                }
+                BotTrust::Untrusted => {
+                    tracing::debug!(bot_id = %msg.author.id, "bot not in trusted_bot_ids, ignoring");
+                    audit.finish(IngressDecision::BotUntrusted);
+                    return;
+                }
             }
         }
 
@@ -717,6 +730,27 @@ impl EventHandler for Handler {
         if !is_dm && !in_allowed_channel && !in_thread {
             audit.finish(IngressDecision::ChannelDenied);
             return;
+        }
+
+        // A monitor notice may only answer and resume work that already runs
+        // in a thread this bot is part of. It never opens a thread, a DM
+        // conversation or a session of its own.
+        if monitor_notice.is_some() {
+            let involved = in_thread
+                && (bot_owns_thread
+                    || self
+                        .bot_participated_in_thread(&ctx.http, msg.channel_id, bot_id)
+                        .await
+                        .0);
+            if !monitor_notice_in_scope(is_dm, in_thread, involved) {
+                tracing::info!(
+                    channel_id = %msg.channel_id,
+                    webhook_id = ?msg.webhook_id,
+                    "monitor notice outside existing work, ignoring"
+                );
+                audit.finish(IngressDecision::MonitorNoticeOutOfScope);
+                return;
+            }
         }
 
         // User message gating (mirrors Slack's AllowUsers logic).
@@ -794,9 +828,9 @@ impl EventHandler for Handler {
         let prompt = resolve_mentions(&msg.content, bot_id, &self.allowed_role_ids);
 
         // No dispatchable text/content → skip.
-        if prompt.is_empty()
-            && (msg.attachments.is_empty() || !self.inbound_attachment_content_blocks)
-        {
+        // Monitor notices carry text only; attachments are never ingested.
+        let ingest_attachments = self.inbound_attachment_content_blocks && monitor_notice.is_none();
+        if prompt.is_empty() && (msg.attachments.is_empty() || !ingest_attachments) {
             audit.finish(IngressDecision::EmptyContent);
             return;
         }
@@ -818,6 +852,10 @@ impl EventHandler for Handler {
             &msg.id.to_string(),
             &bot_id.to_string(),
         );
+        let sender = SenderContext {
+            monitor_notice,
+            ..sender
+        };
 
         // Build extra content blocks from attachments when enabled (audio -> STT,
         // text -> inline, image -> encode, video -> URL for agent-side inspection).
@@ -827,7 +865,7 @@ impl EventHandler for Handler {
         let mut text_file_count: u32 = 0;
         const TEXT_FILE_COUNT_CAP: u32 = 5;
 
-        if self.inbound_attachment_content_blocks {
+        if ingest_attachments {
             for attachment in &msg.attachments {
                 let mime = attachment.content_type.as_deref().unwrap_or("");
                 if media::is_audio_mime(mime) {
@@ -2404,6 +2442,7 @@ fn build_sender_context(
         message_id: Some(message_id.to_string()),
         receiver_id: Some(receiver_id.to_string()),
         recovered_context: None,
+        monitor_notice: None,
     }
 }
 
@@ -2822,22 +2861,54 @@ fn is_denied_user(
     !is_bot && !allow_all_users && !allowed_users.contains(&user_id)
 }
 
-/// Returns true when a bot-authored message passes the trusted-bot gate.
+/// How a bot-authored message passed (or failed) the trusted-bot gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BotTrust {
+    /// Rejected.
+    Untrusted,
+    /// `trusted_bot_ids` is empty ("any bot") or lists the author.
+    Listed,
+    /// A webhook post admitted only because Discord attached an
+    /// `application_id` listed in `trusted_webhook_application_ids`.
+    /// Handled as a monitor notice (reply and resume existing work only).
+    MonitorNotice {
+        webhook_id: u64,
+        application_id: u64,
+    },
+}
+
+/// Classifies a bot-authored message against the trusted-bot gate.
 /// An empty `trusted_bot_ids` keeps the "any bot" behavior. Otherwise the
 /// author must be listed, or the message must be a webhook post whose
 /// `application_id` is a trusted webhook application.
-fn bot_author_trusted(
+fn bot_author_trust(
     trusted_bot_ids: &HashSet<u64>,
     trusted_webhook_application_ids: &HashSet<u64>,
     author_id: u64,
     webhook_id: Option<u64>,
     application_id: Option<u64>,
-) -> bool {
+) -> BotTrust {
     if trusted_bot_ids.is_empty() || trusted_bot_ids.contains(&author_id) {
-        return true;
+        return BotTrust::Listed;
     }
-    webhook_id.is_some()
-        && application_id.is_some_and(|id| trusted_webhook_application_ids.contains(&id))
+    match (webhook_id, application_id) {
+        (Some(webhook_id), Some(application_id))
+            if trusted_webhook_application_ids.contains(&application_id) =>
+        {
+            BotTrust::MonitorNotice {
+                webhook_id,
+                application_id,
+            }
+        }
+        _ => BotTrust::Untrusted,
+    }
+}
+
+/// A monitor notice is in scope only inside a guild thread where this bot is
+/// already involved, so it can answer and resume that work but never start
+/// a new thread, DM conversation or task.
+fn monitor_notice_in_scope(is_dm: bool, in_thread: bool, bot_involved: bool) -> bool {
+    !is_dm && in_thread && bot_involved
 }
 
 /// Returns true when the message/interaction is allowed by the Discord guild gate.
@@ -3656,67 +3727,98 @@ mod tests {
         assert_eq!(DiscordAdapter::resolve_channel(&ch), "222");
     }
 
-    // --- bot_author_trusted tests ---
+    // --- bot_author_trust / monitor notice tests ---
 
     const TRUSTED_APP: u64 = 1510042936027381821;
     const JOB_WEBHOOK: u64 = 1569518082903515199;
+    /// A webhook created later in a new channel: not listed anywhere.
+    const NEW_CHANNEL_WEBHOOK: u64 = 1580000000000000001;
 
     #[test]
     fn bot_trust_empty_allowlist_accepts_any_bot() {
         let none = HashSet::new();
-        assert!(bot_author_trusted(&none, &none, 42, None, None));
+        assert_eq!(
+            bot_author_trust(&none, &none, 42, None, None),
+            BotTrust::Listed
+        );
     }
 
     #[test]
     fn bot_trust_listed_author_accepted() {
         let bots = HashSet::from([42]);
-        assert!(bot_author_trusted(&bots, &HashSet::new(), 42, None, None));
+        assert_eq!(
+            bot_author_trust(&bots, &HashSet::new(), 42, None, None),
+            BotTrust::Listed
+        );
+    }
+
+    /// A webhook whose own ID is listed in `trusted_bot_ids` keeps the
+    /// ordinary trusted-bot path (no monitor-notice restriction).
+    #[test]
+    fn bot_trust_listed_webhook_id_stays_listed() {
+        let bots = HashSet::from([JOB_WEBHOOK]);
+        let apps = HashSet::from([TRUSTED_APP]);
+        assert_eq!(
+            bot_author_trust(
+                &bots,
+                &apps,
+                JOB_WEBHOOK,
+                Some(JOB_WEBHOOK),
+                Some(TRUSTED_APP)
+            ),
+            BotTrust::Listed
+        );
     }
 
     #[test]
     fn bot_trust_unlisted_author_rejected_without_webhook_apps() {
         let bots = HashSet::from([42]);
         let none = HashSet::new();
-        assert!(!bot_author_trusted(
-            &bots,
-            &none,
-            JOB_WEBHOOK,
-            Some(JOB_WEBHOOK),
-            Some(TRUSTED_APP)
-        ));
+        assert_eq!(
+            bot_author_trust(
+                &bots,
+                &none,
+                JOB_WEBHOOK,
+                Some(JOB_WEBHOOK),
+                Some(TRUSTED_APP)
+            ),
+            BotTrust::Untrusted
+        );
     }
 
+    /// An unknown webhook ID from the trusted application is admitted, but
+    /// only as a monitor notice carrying the Discord-assigned IDs.
     #[test]
-    fn bot_trust_webhook_from_trusted_application_accepted() {
+    fn bot_trust_unknown_webhook_from_trusted_application_is_monitor_notice() {
         let bots = HashSet::from([42]);
         let apps = HashSet::from([TRUSTED_APP]);
-        assert!(bot_author_trusted(
-            &bots,
-            &apps,
-            JOB_WEBHOOK,
-            Some(JOB_WEBHOOK),
-            Some(TRUSTED_APP)
-        ));
+        assert_eq!(
+            bot_author_trust(
+                &bots,
+                &apps,
+                NEW_CHANNEL_WEBHOOK,
+                Some(NEW_CHANNEL_WEBHOOK),
+                Some(TRUSTED_APP)
+            ),
+            BotTrust::MonitorNotice {
+                webhook_id: NEW_CHANNEL_WEBHOOK,
+                application_id: TRUSTED_APP,
+            }
+        );
     }
 
     #[test]
     fn bot_trust_webhook_from_other_application_rejected() {
         let bots = HashSet::from([42]);
         let apps = HashSet::from([TRUSTED_APP]);
-        assert!(!bot_author_trusted(
-            &bots,
-            &apps,
-            JOB_WEBHOOK,
-            Some(JOB_WEBHOOK),
-            Some(7)
-        ));
-        assert!(!bot_author_trusted(
-            &bots,
-            &apps,
-            JOB_WEBHOOK,
-            Some(JOB_WEBHOOK),
-            None
-        ));
+        assert_eq!(
+            bot_author_trust(&bots, &apps, JOB_WEBHOOK, Some(JOB_WEBHOOK), Some(7)),
+            BotTrust::Untrusted
+        );
+        assert_eq!(
+            bot_author_trust(&bots, &apps, JOB_WEBHOOK, Some(JOB_WEBHOOK), None),
+            BotTrust::Untrusted
+        );
     }
 
     /// A non-webhook message (e.g. an interaction reply) carrying the trusted
@@ -3725,13 +3827,56 @@ mod tests {
     fn bot_trust_application_id_without_webhook_rejected() {
         let bots = HashSet::from([42]);
         let apps = HashSet::from([TRUSTED_APP]);
-        assert!(!bot_author_trusted(
-            &bots,
-            &apps,
-            77,
-            None,
-            Some(TRUSTED_APP)
-        ));
+        assert_eq!(
+            bot_author_trust(&bots, &apps, 77, None, Some(TRUSTED_APP)),
+            BotTrust::Untrusted
+        );
+    }
+
+    /// In scope: a thread where this bot is already working.
+    #[test]
+    fn monitor_notice_in_existing_thread_work_is_in_scope() {
+        assert!(monitor_notice_in_scope(false, true, true));
+    }
+
+    /// Out of scope: the notice would start new work (a new thread from a
+    /// top-level channel post, a thread this bot is not part of, or a DM).
+    #[test]
+    fn monitor_notice_cannot_start_new_work() {
+        assert!(!monitor_notice_in_scope(false, false, false));
+        assert!(!monitor_notice_in_scope(false, true, false));
+        assert!(!monitor_notice_in_scope(true, false, false));
+        assert!(!monitor_notice_in_scope(true, false, true));
+    }
+
+    /// The agent sees the notice source and its fixed scope in sender_context.
+    #[test]
+    fn monitor_notice_is_marked_in_sender_context() {
+        let base = build_sender_context(
+            &NEW_CHANNEL_WEBHOOK.to_string(),
+            "job-monitor",
+            "MISA ジョブ監視",
+            "thread_ch",
+            Some("parent_ch"),
+            true,
+            "2026-12-06T08:31:09Z",
+            "1",
+            "2",
+        );
+        let plain = serde_json::to_value(&base).unwrap();
+        assert!(plain.get("monitor_notice").is_none());
+
+        let notice = SenderContext {
+            monitor_notice: Some(MonitorNotice::new(NEW_CHANNEL_WEBHOOK, TRUSTED_APP)),
+            ..base
+        };
+        let v = serde_json::to_value(&notice).unwrap();
+        let m = &v["monitor_notice"];
+        assert_eq!(m["webhook_id"], NEW_CHANNEL_WEBHOOK.to_string());
+        assert_eq!(m["application_id"], TRUSTED_APP.to_string());
+        assert_eq!(m["scope"], "reply_and_resume_existing_work");
+        assert_eq!(m["may_start_new_work"], false);
+        assert_eq!(m["grants_approval"], false);
     }
 
     // --- is_denied_user tests (regression for #604) ---

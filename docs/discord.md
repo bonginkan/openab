@@ -189,6 +189,22 @@ A bot-authored message then also passes when it has a `webhook_id` and its
 alone (without `webhook_id`) does not pass. Empty (default) = no change; this
 setting only widens a non-empty `trusted_bot_ids`.
 
+A post admitted this way is a **monitor notice**, not an ordinary bot message:
+
+- It is processed only inside a thread where this bot already works (the bot
+  owns the thread or has posted in it). A post in a top-level channel, in a
+  thread the bot is not part of, or in a DM is dropped with the ingress audit
+  decision `monitor_notice_out_of_scope`, so it never opens a thread or a new
+  session.
+- Attachments are ignored; only the text is forwarded.
+- `sender_context` carries `monitor_notice` with the Discord-assigned
+  `webhook_id` and `application_id`, `scope: "reply_and_resume_existing_work"`,
+  `may_start_new_work: false` and `grants_approval: false`. Agents should only
+  reply to the notice and resume the work already running in that thread.
+
+A webhook whose own ID is listed in `trusted_bot_ids` keeps the ordinary
+trusted-bot path.
+
 ### `allowed_role_ids`
 
 Role IDs that trigger the bot, same as a direct @mention. This enables users to invoke multiple bots simultaneously with a single role mention (e.g. `@AllBots review this`).

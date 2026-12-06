@@ -438,6 +438,41 @@ pub struct SenderContext {
     /// and sanitized failure reasons.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovered_context: Option<crate::context_recovery::RecoveredContext>,
+    /// Set only when the message was admitted as a monitor notice: a webhook
+    /// post accepted because its Discord-assigned `application_id` is listed
+    /// in `trusted_webhook_application_ids`. Such a notice may only be
+    /// answered and may only resume work already running in the thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_notice: Option<MonitorNotice>,
+}
+
+/// Source and scope of a webhook post admitted as a monitor notice.
+/// The IDs are the values Discord attached to the message, never the
+/// display name.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MonitorNotice {
+    pub webhook_id: String,
+    pub application_id: String,
+    /// Always `"reply_and_resume_existing_work"`.
+    pub scope: &'static str,
+    /// Always `false`: the notice cannot start new work.
+    pub may_start_new_work: bool,
+    /// Always `false`: the notice is not an approval or a permission grant.
+    pub grants_approval: bool,
+}
+
+impl MonitorNotice {
+    pub const SCOPE: &'static str = "reply_and_resume_existing_work";
+
+    pub fn new(webhook_id: u64, application_id: u64) -> Self {
+        Self {
+            webhook_id: webhook_id.to_string(),
+            application_id: application_id.to_string(),
+            scope: Self::SCOPE,
+            may_start_new_work: false,
+            grants_approval: false,
+        }
+    }
 }
 
 // --- ChatAdapter trait ---

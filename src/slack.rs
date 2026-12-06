@@ -1950,6 +1950,7 @@ async fn handle_message(
             allowed_channels,
         )
         .await,
+        monitor_notice: None,
     };
 
     let trigger_msg = MessageRef {
