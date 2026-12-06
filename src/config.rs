@@ -560,6 +560,8 @@ pub struct AgentConfig {
     pub env: HashMap<String, String>,
     #[serde(default)]
     pub inherit_env: Vec<String>,
+    #[serde(default)]
+    pub codex_message_phases: bool,
 }
 
 #[derive(Debug, Deserialize)]

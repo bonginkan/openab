@@ -251,10 +251,18 @@ pub fn classify_notification(msg: &JsonRpcMessage) -> Option<AcpEvent> {
     match session_update {
         "agent_message_chunk" => {
             let text = update.get("content")?.get("text")?.as_str()?;
-            let phase = update
-                .get("_meta")
-                .and_then(|meta| meta.get("openai/codex-message-phase"))
-                .and_then(serde_json::Value::as_str)
+            let meta = update.get("_meta").unwrap_or(&Value::Null);
+            let air = meta.pointer("/jetbrains/air");
+            let phase = meta
+                .get("openai/codex-message-phase")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    let air = air?;
+                    if air.get("version")?.as_u64()? != 1 {
+                        return None;
+                    }
+                    air.get("phase")?.as_str()
+                })
                 .and_then(|phase| match phase {
                     "commentary" => Some(AcpMessagePhase::Commentary),
                     "final_answer" => Some(AcpMessagePhase::FinalAnswer),
@@ -479,5 +487,30 @@ mod tests {
             classify_notification(&legacy),
             Some(AcpEvent::Text { text, phase: None }) if text == "legacy"
         ));
+    }
+
+    #[test]
+    fn classify_agent_text_recognizes_codex_acp_v2_phase_metadata() {
+        for (version, phase, expected) in [
+            (1, "commentary", Some(AcpMessagePhase::Commentary)),
+            (1, "final_answer", Some(AcpMessagePhase::FinalAnswer)),
+            (2, "commentary", None),
+        ] {
+            let message = JsonRpcMessage {
+                id: None,
+                method: Some("session/update".into()),
+                params: Some(json!({"update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "update"},
+                    "_meta": {"jetbrains": {"air": {"version": version, "phase": phase}}}
+                }})),
+                result: None,
+                error: None,
+            };
+            let Some(AcpEvent::Text { phase, .. }) = classify_notification(&message) else {
+                panic!("expected an agent text event");
+            };
+            assert_eq!(phase, expected);
+        }
     }
 }

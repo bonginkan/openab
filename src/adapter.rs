@@ -1217,12 +1217,13 @@ impl AdapterRouter {
             tracing::info!(
                 thread_key,
                 other_bot_present,
-                "streaming disabled for this prompt; output will post once when the turn ends"
+                "streaming disabled for this prompt; final output will post when the turn ends"
             );
         }
         let table_mode = self.table_mode;
         let tool_display = self.reactions_config.tool_display;
         let liveness_check_interval = self.liveness_check_interval;
+        let progress_checkpoints = self.pool.codex_message_phases();
         let pending_steer_separators = self.pending_steer_separators.clone();
         let thread_key_for_separator = thread_key.to_string();
         let outbound_attachments = self.outbound_attachments.clone();
@@ -1319,6 +1320,13 @@ impl AdapterRouter {
                                 // Reader saw EOF and already drained pending; nothing to abandon.
                                 None => break,
                             },
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(1500)),
+                                if progress_checkpoints && !commentary_buf.is_empty() => {
+                                flush_commentary_checkpoint(
+                                    &adapter, &thread_channel, &mut commentary_buf, table_mode, message_limit,
+                                ).await;
+                                continue;
+                            }
                             _ = tokio::time::sleep(liveness_check_interval) => {
                                 if !conn.alive() {
                                     response_error = Some("Agent process died".into());
@@ -2584,17 +2592,31 @@ mod tests {
                 .await
                 .insert("discord:thread".into(), steer.into());
         }
-        router
-            .stream_prompt_blocks(
-                &adapter_dyn,
-                "discord:thread",
-                vec![ContentBlock::Text { text: "hi".into() }],
-                &channel,
-                reactions,
-                false,
-            )
-            .await
-            .unwrap();
+        let prompt = router.stream_prompt_blocks(
+            &adapter_dyn,
+            "discord:thread",
+            vec![ContentBlock::Text { text: "hi".into() }],
+            &channel,
+            reactions,
+            false,
+        );
+        tokio::pin!(prompt);
+        if env.contains(&("FAKE_AIR_COMMENTARY", "yes")) {
+            let progress = async {
+                loop {
+                    if !adapter.sent.lock().await.is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                _ = &mut prompt => panic!("the final answer arrived before the progress post"),
+                _ = progress => {},
+            }
+            assert_eq!(*adapter.sent.lock().await, ["checkpoint during the wait"]);
+        }
+        prompt.await.unwrap();
         let sent = adapter.sent.lock().await.clone();
         sent
     }
@@ -2618,6 +2640,15 @@ mod tests {
     async fn non_streaming_agent_completion_keeps_final_output() {
         let sent = route_fake_agent_prompt(&[("FAKE_LOAD", "ok")], None).await;
         assert_eq!(sent, ["answer from 1"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_streaming_codex_progress_arrives_before_the_final_answer() {
+        let sent =
+            route_fake_agent_prompt(&[("FAKE_LOAD", "ok"), ("FAKE_AIR_COMMENTARY", "yes")], None)
+                .await;
+        assert_eq!(sent, ["checkpoint during the wait", "answer from 1"]);
     }
 
     #[cfg(unix)]

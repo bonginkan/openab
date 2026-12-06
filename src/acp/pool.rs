@@ -136,8 +136,12 @@ impl SessionPool {
             &self.config.inherit_env,
         )
         .await?;
-        conn.initialize().await?;
+        conn.initialize(self.codex_message_phases()).await?;
         Ok(conn)
+    }
+
+    pub(crate) fn codex_message_phases(&self) -> bool {
+        self.config.codex_message_phases
     }
 
     pub async fn get_or_create(&self, thread_id: &str) -> Result<()> {
@@ -674,6 +678,9 @@ while IFS= read -r line; do
   echo "$n $method" >> "$FAKE_DIR/log"
   case "$method" in
     initialize)
+      if [ "$FAKE_AIR_COMMENTARY" = "yes" ]; then
+        case "$line" in *'"jetbrains":{"air":{"version":1}}'*) ;; *) exit 1 ;; esac
+      fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"fake"}}}\n' "$id" ;;
     session/load)
       case "$FAKE_LOAD" in
@@ -696,6 +703,10 @@ while IFS= read -r line; do
       if [ "$FAKE_COMMENTARY" = "yes" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","_meta":{"openai/codex-message-phase":"commentary"},"content":{"type":"text","text":"checkpoint before final"}}}}\n' "$sid"
       fi
+      if [ "$FAKE_AIR_COMMENTARY" = "yes" ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","_meta":{"jetbrains":{"air":{"version":1,"phase":"commentary"}}},"content":{"type":"text","text":"checkpoint during the wait"}}}}\n' "$sid"
+        sleep 3
+      fi
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer from %s"}}}}\n' "$sid" "$n"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
   esac
@@ -709,6 +720,7 @@ done
     pub(crate) fn fake_pool(dir: &std::path::Path, env: &[(&str, &str)]) -> super::SessionPool {
         let script = dir.join("fake-agent.sh");
         std::fs::write(&script, FAKE_AGENT).unwrap();
+        let codex_message_phases = env.contains(&("FAKE_AIR_COMMENTARY", "yes"));
         let mut env: HashMap<String, String> = env
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -729,6 +741,7 @@ done
                 working_dir: dir.to_string_lossy().into_owned(),
                 env,
                 inherit_env: Vec::new(),
+                codex_message_phases,
             },
             max_sessions: 4,
             mapping_path: dir.join("thread_map.json"),

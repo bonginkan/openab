@@ -484,13 +484,18 @@ impl AcpConnection {
         Ok(resp)
     }
 
-    pub async fn initialize(&mut self) -> Result<()> {
+    pub async fn initialize(&mut self, codex_message_phases: bool) -> Result<()> {
+        let capabilities = if codex_message_phases {
+            json!({"_meta": {"jetbrains": {"air": {"version": 1}}}})
+        } else {
+            json!({})
+        };
         let resp = self
             .send_request(
                 "initialize",
                 Some(json!({
                     "protocolVersion": 1,
-                    "clientCapabilities": {},
+                    "clientCapabilities": capabilities,
                     "clientInfo": {"name": "openab", "version": "0.1.0"},
                 })),
             )
