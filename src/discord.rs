@@ -27,7 +27,7 @@ use serenity::model::application::{
 };
 use serenity::model::channel::{AutoArchiveDuration, Message, MessageType, ReactionType};
 use serenity::model::gateway::Ready;
-use serenity::model::id::{ChannelId, MessageId, UserId};
+use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 use serenity::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -265,6 +265,11 @@ pub struct Handler {
     pub trusted_bot_ids: HashSet<u64>,
     /// Applications whose webhook messages are trusted (see config docs).
     pub trusted_webhook_application_ids: HashSet<u64>,
+    /// Guild roles that admit an unlisted bot account (see config docs).
+    pub trusted_bot_role_ids: HashSet<u64>,
+    /// Trusted-role lookup results. Bounds REST member lookups; entries expire after `TRUSTED_ROLE_CACHE_TTL`
+    /// so a removed role stops admitting the bot within that window.
+    pub trusted_bot_role_cache: tokio::sync::Mutex<TrustedRoleCache>,
     pub allow_user_messages: AllowUsers,
     /// Role IDs that trigger the bot (same as direct @mention).
     pub allowed_role_ids: HashSet<u64>,
@@ -295,7 +300,53 @@ pub struct Handler {
     pub replayed: std::sync::atomic::AtomicBool,
 }
 
+/// (guild_id, bot user_id) → (checked_at, matching trusted role or None).
+type TrustedRoleCache = HashMap<(u64, u64), (tokio::time::Instant, Option<u64>)>;
+
+/// How long a trusted-role lookup result is reused before asking Discord again.
+const TRUSTED_ROLE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Handler {
+    /// Returns the first role in `trusted_bot_role_ids` that `user_id` holds in
+    /// `guild_id`, verified through the Discord REST member lookup. Fails
+    /// closed: a lookup error is treated as "no trusted role" and not cached.
+    async fn trusted_bot_role(
+        &self,
+        http: &Http,
+        guild_id: GuildId,
+        user_id: UserId,
+    ) -> Option<u64> {
+        let key = (guild_id.get(), user_id.get());
+        {
+            let cache = self.trusted_bot_role_cache.lock().await;
+            if let Some((checked_at, role)) = cache.get(&key) {
+                if checked_at.elapsed() < TRUSTED_ROLE_CACHE_TTL {
+                    return *role;
+                }
+            }
+        }
+        let member = match http.get_member(guild_id, user_id).await {
+            Ok(member) => member,
+            Err(e) => {
+                tracing::warn!(
+                    guild_id = %guild_id,
+                    user_id = %user_id,
+                    error = %e,
+                    "trusted role lookup failed, rejecting (fail-closed)"
+                );
+                return None;
+            }
+        };
+        let role = matching_trusted_role(
+            &self.trusted_bot_role_ids,
+            member.roles.iter().map(|r| r.get()),
+        );
+        let mut cache = self.trusted_bot_role_cache.lock().await;
+        cache.retain(|_, (checked_at, _)| checked_at.elapsed() < TRUSTED_ROLE_CACHE_TTL);
+        cache.insert(key, (tokio::time::Instant::now(), role));
+        role
+    }
+
     fn guild_allowed(&self, guild_id: Option<u64>) -> bool {
         is_allowed_guild(self.allow_all_guilds, &self.allowed_guilds, guild_id)
     }
@@ -582,8 +633,9 @@ impl EventHandler for Handler {
         let is_user_trigger = is_mentioned || is_reply_to_bot;
 
         // Bot message gating (from upstream #321)
-        // Set when a webhook post is admitted only through
-        // `trusted_webhook_application_ids`; such a post is a monitor notice.
+        // Set when a bot message is admitted only through
+        // `trusted_webhook_application_ids` or `trusted_bot_role_ids`; such a
+        // message is a monitor notice.
         let mut monitor_notice: Option<MonitorNotice> = None;
         if msg.author.bot {
             match self.allow_bot_messages {
@@ -661,12 +713,28 @@ impl EventHandler for Handler {
                     webhook_id,
                     application_id,
                 } => {
-                    monitor_notice = Some(MonitorNotice::new(webhook_id, application_id));
+                    monitor_notice = Some(MonitorNotice::from_webhook(webhook_id, application_id));
                 }
                 BotTrust::Untrusted => {
-                    tracing::debug!(bot_id = %msg.author.id, "bot not in trusted_bot_ids, ignoring");
-                    audit.finish(IngressDecision::BotUntrusted);
-                    return;
+                    // A webhook has no guild membership; only a bot account can
+                    // hold a trusted role.
+                    let role = match (msg.webhook_id, msg.guild_id) {
+                        (None, Some(guild_id)) if !self.trusted_bot_role_ids.is_empty() => {
+                            self.trusted_bot_role(&ctx.http, guild_id, msg.author.id)
+                                .await
+                        }
+                        _ => None,
+                    };
+                    match role {
+                        Some(role_id) => {
+                            monitor_notice = Some(MonitorNotice::from_role(role_id));
+                        }
+                        None => {
+                            tracing::debug!(bot_id = %msg.author.id, "bot not in trusted_bot_ids, ignoring");
+                            audit.finish(IngressDecision::BotUntrusted);
+                            return;
+                        }
+                    }
                 }
             }
         }
@@ -830,6 +898,9 @@ impl EventHandler for Handler {
         // No dispatchable text/content → skip.
         // Monitor notices carry text only; attachments are never ingested.
         let ingest_attachments = self.inbound_attachment_content_blocks && monitor_notice.is_none();
+        // A monitor notice may only continue existing work: the dispatcher
+        // reuses or restores the thread's session and never creates one for it.
+        let resume_only = monitor_notice.is_some();
         if prompt.is_empty() && (msg.attachments.is_empty() || !ingest_attachments) {
             audit.finish(IngressDecision::EmptyContent);
             return;
@@ -1082,6 +1153,7 @@ impl EventHandler for Handler {
                 estimated_tokens,
                 other_bot_present: other_bot_present_flag,
                 spool_id: None,
+                resume_only,
             };
             match dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1225,6 +1297,7 @@ impl EventHandler for Handler {
                         estimated_tokens: pm.estimated_tokens,
                         other_bot_present: pm.other_bot_present,
                         spool_id: Some(pm.id),
+                        resume_only: pm.resume_only,
                     };
                     if let Err(e) = self
                         .dispatcher
@@ -2904,6 +2977,16 @@ fn bot_author_trust(
     }
 }
 
+/// The first of `member_roles` that is listed in `trusted_bot_role_ids`.
+fn matching_trusted_role(
+    trusted_bot_role_ids: &HashSet<u64>,
+    member_roles: impl IntoIterator<Item = u64>,
+) -> Option<u64> {
+    member_roles
+        .into_iter()
+        .find(|role| trusted_bot_role_ids.contains(role))
+}
+
 /// A monitor notice is in scope only inside a guild thread where this bot is
 /// already involved, so it can answer and resume that work but never start
 /// a new thread, DM conversation or task.
@@ -3867,13 +3950,61 @@ mod tests {
         assert!(plain.get("monitor_notice").is_none());
 
         let notice = SenderContext {
-            monitor_notice: Some(MonitorNotice::new(NEW_CHANNEL_WEBHOOK, TRUSTED_APP)),
+            monitor_notice: Some(MonitorNotice::from_webhook(
+                NEW_CHANNEL_WEBHOOK,
+                TRUSTED_APP,
+            )),
             ..base
         };
         let v = serde_json::to_value(&notice).unwrap();
         let m = &v["monitor_notice"];
+        assert_eq!(m["basis"], "webhook_application");
+        assert!(m.get("role_id").is_none());
         assert_eq!(m["webhook_id"], NEW_CHANNEL_WEBHOOK.to_string());
         assert_eq!(m["application_id"], TRUSTED_APP.to_string());
+        assert_eq!(m["scope"], "reply_and_resume_existing_work");
+        assert_eq!(m["may_start_new_work"], false);
+        assert_eq!(m["grants_approval"], false);
+    }
+
+    const TEAM_ROLE: u64 = 1522166730988716062;
+
+    #[test]
+    fn trusted_role_matches_only_listed_roles() {
+        let trusted = HashSet::from([TEAM_ROLE]);
+        assert_eq!(
+            matching_trusted_role(&trusted, [11, TEAM_ROLE, 12]),
+            Some(TEAM_ROLE)
+        );
+        assert_eq!(matching_trusted_role(&trusted, [11, 12]), None);
+        assert_eq!(matching_trusted_role(&trusted, []), None);
+        assert_eq!(matching_trusted_role(&HashSet::new(), [TEAM_ROLE]), None);
+    }
+
+    /// A bot admitted by role carries the role and the same fixed scope.
+    #[test]
+    fn role_monitor_notice_is_marked_in_sender_context() {
+        let base = build_sender_context(
+            "42",
+            "new-bot",
+            "New Bot",
+            "thread_ch",
+            Some("parent_ch"),
+            true,
+            "2026-12-06T08:31:09Z",
+            "1",
+            "2",
+        );
+        let notice = SenderContext {
+            monitor_notice: Some(MonitorNotice::from_role(TEAM_ROLE)),
+            ..base
+        };
+        let v = serde_json::to_value(&notice).unwrap();
+        let m = &v["monitor_notice"];
+        assert_eq!(m["basis"], "guild_role");
+        assert_eq!(m["role_id"], TEAM_ROLE.to_string());
+        assert!(m.get("webhook_id").is_none());
+        assert!(m.get("application_id").is_none());
         assert_eq!(m["scope"], "reply_and_resume_existing_work");
         assert_eq!(m["may_start_new_work"], false);
         assert_eq!(m["grants_approval"], false);

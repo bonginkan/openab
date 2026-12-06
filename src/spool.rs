@@ -50,6 +50,10 @@ pub struct PersistedMessage {
     pub trigger_msg: MessageRef,
     pub estimated_tokens: usize,
     pub other_bot_present: bool,
+    /// See `dispatch::BufferedMessage::resume_only`. Absent in entries written
+    /// before the field existed, which were ordinary messages.
+    #[serde(default)]
+    pub resume_only: bool,
     pub enqueued_at_ms: i64,
 }
 
@@ -234,6 +238,7 @@ mod tests {
             },
             estimated_tokens: 42,
             other_bot_present: false,
+            resume_only: false,
             enqueued_at_ms: now_ms(),
         }
     }
