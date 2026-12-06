@@ -174,6 +174,21 @@ ID validation failures stop startup. Restart the process after registry changes.
 Keep trusted collaborators that are not registered Agent Office identities in
 `trusted_bot_ids`; URL entries merge with those explicit exceptions.
 
+### `trusted_webhook_application_ids`
+
+A webhook post carries the webhook's own ID as its author ID, so each webhook
+normally needs its own `trusted_bot_ids` entry. When a trusted application
+creates a webhook per channel, list the application instead:
+
+```toml
+trusted_webhook_application_ids = ["123456789012345678"]
+```
+
+A bot-authored message then also passes when it has a `webhook_id` and its
+`application_id` is listed. The display name is never used. The application ID
+alone (without `webhook_id`) does not pass. Empty (default) = no change; this
+setting only widens a non-empty `trusted_bot_ids`.
+
 ### `allowed_role_ids`
 
 Role IDs that trigger the bot, same as a direct @mention. This enables users to invoke multiple bots simultaneously with a single role mention (e.g. `@AllBots review this`).

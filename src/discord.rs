@@ -262,6 +262,8 @@ pub struct Handler {
     pub adapter: OnceLock<Arc<dyn ChatAdapter>>,
     pub allow_bot_messages: AllowBots,
     pub trusted_bot_ids: HashSet<u64>,
+    /// Applications whose webhook messages are trusted (see config docs).
+    pub trusted_webhook_application_ids: HashSet<u64>,
     pub allow_user_messages: AllowUsers,
     /// Role IDs that trigger the bot (same as direct @mention).
     pub allowed_role_ids: HashSet<u64>,
@@ -643,9 +645,13 @@ impl EventHandler for Handler {
                 }
             }
 
-            if !self.trusted_bot_ids.is_empty()
-                && !self.trusted_bot_ids.contains(&msg.author.id.get())
-            {
+            if !bot_author_trusted(
+                &self.trusted_bot_ids,
+                &self.trusted_webhook_application_ids,
+                msg.author.id.get(),
+                msg.webhook_id.map(|id| id.get()),
+                msg.application_id.map(|id| id.get()),
+            ) {
                 tracing::debug!(bot_id = %msg.author.id, "bot not in trusted_bot_ids, ignoring");
                 audit.finish(IngressDecision::BotUntrusted);
                 return;
@@ -2816,6 +2822,24 @@ fn is_denied_user(
     !is_bot && !allow_all_users && !allowed_users.contains(&user_id)
 }
 
+/// Returns true when a bot-authored message passes the trusted-bot gate.
+/// An empty `trusted_bot_ids` keeps the "any bot" behavior. Otherwise the
+/// author must be listed, or the message must be a webhook post whose
+/// `application_id` is a trusted webhook application.
+fn bot_author_trusted(
+    trusted_bot_ids: &HashSet<u64>,
+    trusted_webhook_application_ids: &HashSet<u64>,
+    author_id: u64,
+    webhook_id: Option<u64>,
+    application_id: Option<u64>,
+) -> bool {
+    if trusted_bot_ids.is_empty() || trusted_bot_ids.contains(&author_id) {
+        return true;
+    }
+    webhook_id.is_some()
+        && application_id.is_some_and(|id| trusted_webhook_application_ids.contains(&id))
+}
+
 /// Returns true when the message/interaction is allowed by the Discord guild gate.
 /// DMs have no guild ID and are handled by the separate `allow_dm` gate.
 fn is_allowed_guild(
@@ -3630,6 +3654,84 @@ mod tests {
             origin_event_id: None,
         };
         assert_eq!(DiscordAdapter::resolve_channel(&ch), "222");
+    }
+
+    // --- bot_author_trusted tests ---
+
+    const TRUSTED_APP: u64 = 1510042936027381821;
+    const JOB_WEBHOOK: u64 = 1569518082903515199;
+
+    #[test]
+    fn bot_trust_empty_allowlist_accepts_any_bot() {
+        let none = HashSet::new();
+        assert!(bot_author_trusted(&none, &none, 42, None, None));
+    }
+
+    #[test]
+    fn bot_trust_listed_author_accepted() {
+        let bots = HashSet::from([42]);
+        assert!(bot_author_trusted(&bots, &HashSet::new(), 42, None, None));
+    }
+
+    #[test]
+    fn bot_trust_unlisted_author_rejected_without_webhook_apps() {
+        let bots = HashSet::from([42]);
+        let none = HashSet::new();
+        assert!(!bot_author_trusted(
+            &bots,
+            &none,
+            JOB_WEBHOOK,
+            Some(JOB_WEBHOOK),
+            Some(TRUSTED_APP)
+        ));
+    }
+
+    #[test]
+    fn bot_trust_webhook_from_trusted_application_accepted() {
+        let bots = HashSet::from([42]);
+        let apps = HashSet::from([TRUSTED_APP]);
+        assert!(bot_author_trusted(
+            &bots,
+            &apps,
+            JOB_WEBHOOK,
+            Some(JOB_WEBHOOK),
+            Some(TRUSTED_APP)
+        ));
+    }
+
+    #[test]
+    fn bot_trust_webhook_from_other_application_rejected() {
+        let bots = HashSet::from([42]);
+        let apps = HashSet::from([TRUSTED_APP]);
+        assert!(!bot_author_trusted(
+            &bots,
+            &apps,
+            JOB_WEBHOOK,
+            Some(JOB_WEBHOOK),
+            Some(7)
+        ));
+        assert!(!bot_author_trusted(
+            &bots,
+            &apps,
+            JOB_WEBHOOK,
+            Some(JOB_WEBHOOK),
+            None
+        ));
+    }
+
+    /// A non-webhook message (e.g. an interaction reply) carrying the trusted
+    /// application ID does not pass on application ID alone.
+    #[test]
+    fn bot_trust_application_id_without_webhook_rejected() {
+        let bots = HashSet::from([42]);
+        let apps = HashSet::from([TRUSTED_APP]);
+        assert!(!bot_author_trusted(
+            &bots,
+            &apps,
+            77,
+            None,
+            Some(TRUSTED_APP)
+        ));
     }
 
     // --- is_denied_user tests (regression for #604) ---
