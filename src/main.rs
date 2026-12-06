@@ -433,6 +433,14 @@ async fn main() -> anyhow::Result<()> {
         let allowed_users = parse_id_set(&discord_cfg.allowed_users, "discord.allowed_users")?;
         let trusted_bot_ids =
             parse_id_set(&discord_cfg.trusted_bot_ids, "discord.trusted_bot_ids")?;
+        let trusted_webhook_application_ids = parse_id_set(
+            &discord_cfg.trusted_webhook_application_ids,
+            "discord.trusted_webhook_application_ids",
+        )?;
+        let trusted_bot_role_ids = parse_id_set(
+            &discord_cfg.trusted_bot_role_ids,
+            "discord.trusted_bot_role_ids",
+        )?;
         let allowed_role_ids =
             parse_id_set(&discord_cfg.allowed_role_ids, "discord.allowed_role_ids")?;
         info!(
@@ -443,6 +451,8 @@ async fn main() -> anyhow::Result<()> {
             channels = allowed_channels.len(),
             users = allowed_users.len(),
             trusted_bots = trusted_bot_ids.len(),
+            trusted_webhook_apps = trusted_webhook_application_ids.len(),
+            trusted_bot_roles = trusted_bot_role_ids.len(),
             role_triggers = allowed_role_ids.len(),
             allow_bot_messages = ?discord_cfg.allow_bot_messages,
             allow_user_messages = ?discord_cfg.allow_user_messages,
@@ -519,6 +529,9 @@ async fn main() -> anyhow::Result<()> {
             adapter: std::sync::OnceLock::new(),
             allow_bot_messages: discord_cfg.allow_bot_messages,
             trusted_bot_ids,
+            trusted_webhook_application_ids,
+            trusted_bot_role_ids,
+            trusted_bot_role_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             allow_user_messages: discord_cfg.allow_user_messages,
             allowed_role_ids,
             participated_threads: tokio::sync::Mutex::new(seeded_participation),

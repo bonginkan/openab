@@ -46,6 +46,26 @@ pub struct SessionPool {
     mapping_path: PathBuf,
 }
 
+/// Outcome of `SessionPool::acquire`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionAcquire {
+    /// A live connection for the thread was already running.
+    Reused,
+    /// The thread's saved session was restored via `session/load`.
+    Resumed,
+    /// A new session was started (`session/new`).
+    Created,
+    /// Resume-only request and no existing session could be used.
+    Unavailable,
+}
+
+impl SessionAcquire {
+    /// True when the session continues existing work (not a new session).
+    pub fn is_existing(self) -> bool {
+        matches!(self, Self::Reused | Self::Resumed)
+    }
+}
+
 type EvictionCandidate = (String, Arc<Mutex<AcpConnection>>, Instant, Option<String>);
 
 fn remove_if_same_handle<T>(
@@ -145,6 +165,17 @@ impl SessionPool {
     }
 
     pub async fn get_or_create(&self, thread_id: &str) -> Result<()> {
+        self.acquire(thread_id, true).await.map(|_| ())
+    }
+
+    /// Make the thread's session available for a turn.
+    ///
+    /// With `allow_new == false` only an existing session may be used: a live
+    /// connection is reused, or a saved session is restored via
+    /// `session/load`. When neither is possible (no saved session, the agent
+    /// cannot load sessions, or the load fails) this returns
+    /// `SessionAcquire::Unavailable` and never runs `session/new`.
+    pub async fn acquire(&self, thread_id: &str, allow_new: bool) -> Result<SessionAcquire> {
         let create_gate = {
             let mut state = self.state.write().await;
             get_or_insert_gate(&mut state.creating, thread_id)
@@ -164,7 +195,7 @@ impl SessionPool {
         if let Some(conn) = existing.clone() {
             let conn = conn.lock().await;
             if conn.alive() {
-                return Ok(());
+                return Ok(SessionAcquire::Reused);
             }
             if saved_session_id.is_none() {
                 saved_session_id = conn.acp_session_id.clone();
@@ -204,6 +235,11 @@ impl SessionPool {
             }
         }
 
+        if !allow_new && saved_session_id.is_none() {
+            info!(thread_id, "no existing session to resume; not creating one");
+            return Ok(SessionAcquire::Unavailable);
+        }
+
         // Build the replacement connection outside the state lock so one stuck
         // initialization does not block all unrelated sessions.
         let mut new_conn = self.spawn_initialized_connection().await?;
@@ -216,6 +252,10 @@ impl SessionPool {
                         info!(thread_id, session_id = %sid, "session resumed via session/load");
                         resumed = true;
                     }
+                    Err(e) if !allow_new => {
+                        warn!(thread_id, session_id = %sid, error = %e, "session/load failed; resume-only request, not creating a new session");
+                        return Ok(SessionAcquire::Unavailable);
+                    }
                     Err(e) => {
                         warn!(thread_id, session_id = %sid, error = %e, "session/load failed, creating new session on a fresh agent process");
                         // The agent may still be replaying the stored session
@@ -225,6 +265,14 @@ impl SessionPool {
                     }
                 }
             }
+        }
+
+        if !resumed && !allow_new {
+            info!(
+                thread_id,
+                "agent cannot restore the saved session; not creating one"
+            );
+            return Ok(SessionAcquire::Unavailable);
         }
 
         if !resumed {
@@ -250,10 +298,10 @@ impl SessionPool {
         // initializing this one.
         if let Some(existing) = state.active.get(thread_id).cloned() {
             let Ok(existing) = existing.try_lock() else {
-                return Ok(());
+                return Ok(SessionAcquire::Reused);
             };
             if existing.alive() {
-                return Ok(());
+                return Ok(SessionAcquire::Reused);
             }
             warn!(thread_id, "stale connection, rebuilding");
             drop(existing);
@@ -309,7 +357,11 @@ impl SessionPool {
             );
         }
         self.save_mapping(&state.persisted);
-        Ok(())
+        Ok(if resumed {
+            SessionAcquire::Resumed
+        } else {
+            SessionAcquire::Created
+        })
     }
 
     /// Get mutable access to a connection. Caller must have called get_or_create first.
@@ -716,8 +768,19 @@ done
     #[cfg(unix)]
     const THREAD: &str = "discord:thread";
 
+    /// Fake pool whose `THREAD` has a saved session (`saved-session`).
     #[cfg(unix)]
     pub(crate) fn fake_pool(dir: &std::path::Path, env: &[(&str, &str)]) -> super::SessionPool {
+        fake_pool_with_saved(dir, env, true)
+    }
+
+    /// Fake pool; `THREAD` has a saved session only when `saved` is true.
+    #[cfg(unix)]
+    pub(crate) fn fake_pool_with_saved(
+        dir: &std::path::Path,
+        env: &[(&str, &str)],
+        saved: bool,
+    ) -> super::SessionPool {
         let script = dir.join("fake-agent.sh");
         std::fs::write(&script, FAKE_AGENT).unwrap();
         let codex_message_phases = env.contains(&("FAKE_AIR_COMMENTARY", "yes"));
@@ -726,7 +789,11 @@ done
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
         env.insert("FAKE_DIR".into(), dir.to_string_lossy().into_owned());
-        let saved = HashMap::from([(THREAD.to_string(), "saved-session".to_string())]);
+        let saved = if saved {
+            HashMap::from([(THREAD.to_string(), "saved-session".to_string())])
+        } else {
+            HashMap::new()
+        };
         super::SessionPool {
             state: tokio::sync::RwLock::new(super::PoolState {
                 active: HashMap::new(),
@@ -781,7 +848,7 @@ done
     }
 
     #[cfg(unix)]
-    fn agent_log(dir: &std::path::Path) -> Vec<String> {
+    pub(crate) fn agent_log(dir: &std::path::Path) -> Vec<String> {
         std::fs::read_to_string(dir.join("log"))
             .unwrap_or_default()
             .lines()
@@ -864,5 +931,68 @@ done
         assert!(pool.get_or_create(THREAD).await.is_err());
         assert!(!pool.state.read().await.active.contains_key(THREAD));
         assert_eq!(agent_log(dir.path()), ["1 initialize", "1 session/load"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_only_without_saved_session_starts_no_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool_with_saved(dir.path(), &[("FAKE_LOAD", "ok")], false);
+
+        let acquired = pool.acquire(THREAD, false).await.unwrap();
+
+        assert_eq!(acquired, super::SessionAcquire::Unavailable);
+        assert!(!pool.state.read().await.active.contains_key(THREAD));
+        assert!(agent_log(dir.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_only_rejected_load_creates_no_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(dir.path(), &[("FAKE_LOAD", "reject")]);
+
+        let acquired = pool.acquire(THREAD, false).await.unwrap();
+
+        assert_eq!(acquired, super::SessionAcquire::Unavailable);
+        assert!(!pool.state.read().await.active.contains_key(THREAD));
+        // The saved session stays resumable for a later ordinary message.
+        assert!(pool.state.read().await.suspended.contains_key(THREAD));
+        assert_eq!(agent_log(dir.path()), ["1 initialize", "1 session/load"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resume_only_restores_saved_session_and_reuses_live_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]);
+
+        assert_eq!(
+            pool.acquire(THREAD, false).await.unwrap(),
+            super::SessionAcquire::Resumed
+        );
+        assert_eq!(
+            pool.acquire(THREAD, false).await.unwrap(),
+            super::SessionAcquire::Reused
+        );
+        let (session_id, _) = prompt_once(&pool).await;
+        assert_eq!(session_id.as_deref(), Some("saved-session"));
+        assert_eq!(
+            agent_log(dir.path()),
+            ["1 initialize", "1 session/load", "1 session/prompt"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ordinary_acquire_without_saved_session_creates_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool_with_saved(dir.path(), &[], false);
+
+        assert_eq!(
+            pool.acquire(THREAD, true).await.unwrap(),
+            super::SessionAcquire::Created
+        );
+        assert_eq!(agent_log(dir.path()), ["1 initialize", "1 session/new"]);
     }
 }

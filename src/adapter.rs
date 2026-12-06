@@ -438,6 +438,65 @@ pub struct SenderContext {
     /// and sanitized failure reasons.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovered_context: Option<crate::context_recovery::RecoveredContext>,
+    /// Set only when the message was admitted as a monitor notice: a webhook
+    /// post accepted because its Discord-assigned `application_id` is listed
+    /// in `trusted_webhook_application_ids`, or a bot accepted because it holds
+    /// a role listed in `trusted_bot_role_ids`. Such a notice may only be
+    /// answered and may only resume work already running in the thread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_notice: Option<MonitorNotice>,
+}
+
+/// Source and scope of a bot message admitted as a monitor notice.
+/// The IDs are the values Discord attached to the message or returned for the
+/// member, never the display name.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct MonitorNotice {
+    /// `"webhook_application"` or `"guild_role"`: which check admitted it.
+    pub basis: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub webhook_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application_id: Option<String>,
+    /// The trusted role the author held, verified through the Discord REST API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    /// Always `"reply_and_resume_existing_work"`.
+    pub scope: &'static str,
+    /// Always `false`: the notice cannot start new work.
+    pub may_start_new_work: bool,
+    /// Always `false`: the notice is not an approval or a permission grant.
+    pub grants_approval: bool,
+}
+
+impl MonitorNotice {
+    pub const SCOPE: &'static str = "reply_and_resume_existing_work";
+
+    /// A webhook post whose `application_id` is a trusted application.
+    pub fn from_webhook(webhook_id: u64, application_id: u64) -> Self {
+        Self {
+            basis: "webhook_application",
+            webhook_id: Some(webhook_id.to_string()),
+            application_id: Some(application_id.to_string()),
+            role_id: None,
+            scope: Self::SCOPE,
+            may_start_new_work: false,
+            grants_approval: false,
+        }
+    }
+
+    /// A bot account that holds a trusted guild role.
+    pub fn from_role(role_id: u64) -> Self {
+        Self {
+            basis: "guild_role",
+            webhook_id: None,
+            application_id: None,
+            role_id: Some(role_id.to_string()),
+            scope: Self::SCOPE,
+            may_start_new_work: false,
+            grants_approval: false,
+        }
+    }
 }
 
 // --- ChatAdapter trait ---

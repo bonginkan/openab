@@ -17,6 +17,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use tracing::{debug, error, info, info_span, warn};
 
+use crate::acp::pool::SessionAcquire;
 use crate::acp::ContentBlock;
 use crate::adapter::{AdapterRouter, ChannelRef, ChatAdapter, MessageRef};
 use crate::config::ReactionsConfig;
@@ -58,6 +59,11 @@ pub struct BufferedMessage {
     /// buffered; carried so the consumer can ack (remove) it on pickup, and so a
     /// message replayed from the spool skips re-persisting.
     pub spool_id: Option<u64>,
+    /// When true the message may only continue work that already exists in
+    /// its thread: `dispatch_batch` reuses or restores the thread's session
+    /// and never starts a new one for it. Set for trusted-bot notices whose
+    /// trust is limited to replying and resuming existing work.
+    pub resume_only: bool,
 }
 
 /// How `thread_key` is built for the dispatcher's per-thread map.
@@ -127,8 +133,10 @@ impl ThreadHandle {
 pub trait DispatchTarget: Send + Sync + 'static {
     fn reactions_config(&self) -> &ReactionsConfig;
 
-    /// Ensure the ACP session for `session_key` exists (idempotent).
-    async fn ensure_session(&self, session_key: &str) -> Result<()>;
+    /// Make the ACP session for `session_key` available. With
+    /// `allow_new == false` only an existing session is reused or restored;
+    /// `SessionAcquire::Unavailable` is returned instead of creating one.
+    async fn acquire_session(&self, session_key: &str, allow_new: bool) -> Result<SessionAcquire>;
 
     /// Drive one ACP turn with the pre-packed `content_blocks`.
     #[allow(clippy::too_many_arguments)]
@@ -157,8 +165,8 @@ impl DispatchTarget for AdapterRouter {
         AdapterRouter::reactions_config(self)
     }
 
-    async fn ensure_session(&self, session_key: &str) -> Result<()> {
-        self.pool().get_or_create(session_key).await
+    async fn acquire_session(&self, session_key: &str, allow_new: bool) -> Result<SessionAcquire> {
+        self.pool().acquire(session_key, allow_new).await
     }
 
     async fn stream_prompt_blocks(
@@ -449,6 +457,7 @@ impl Dispatcher {
                     trigger_msg: msg.trigger_msg.clone(),
                     estimated_tokens: msg.estimated_tokens,
                     other_bot_present: msg.other_bot_present,
+                    resume_only: msg.resume_only,
                     enqueued_at_ms: now_ms(),
                 };
                 msg.spool_id = Some(spool.append(persisted));
@@ -890,7 +899,6 @@ async fn dispatch_batch(
     active_reactions: &Arc<Mutex<ActiveReactions>>,
 ) {
     let dispatch_start = Instant::now();
-    let batch_size = batch.len();
     let session_key = Dispatcher::session_key(thread_channel);
 
     // Apply 👀 reaction to every message in the batch before dispatch (§6.7).
@@ -901,6 +909,39 @@ async fn dispatch_batch(
     for msg in batch.iter() {
         let _ = adapter.add_reaction(&msg.trigger_msg, queued_emoji).await;
     }
+
+    // A new session may be started only on behalf of an ordinary message.
+    // Resume-only messages (trusted-bot notices) may continue existing work.
+    let allow_new = batch.iter().any(|m| !m.resume_only);
+    let acquired = match target.acquire_session(&session_key, allow_new).await {
+        Ok(acquired) => acquired,
+        Err(e) => {
+            let user_msg = format_user_error(&e.to_string());
+            let _ = adapter
+                .send_message(thread_channel, &format!("⚠️ {user_msg}"))
+                .await;
+            error!("pool error in dispatch_batch: {e}");
+            return;
+        }
+    };
+    let (batch, skipped) = split_resume_only(batch, acquired);
+    for msg in skipped.iter() {
+        let _ = adapter
+            .remove_reaction(&msg.trigger_msg, queued_emoji)
+            .await;
+    }
+    if !skipped.is_empty() {
+        info!(
+            session_key = %session_key,
+            skipped = skipped.len(),
+            acquired = ?acquired,
+            "resume-only messages skipped: no existing work in this thread"
+        );
+    }
+    if batch.is_empty() {
+        return;
+    }
+    let batch_size = batch.len();
 
     // Collect per-event observability data (before consuming the batch).
     let tokens_per_event: Vec<usize> = batch.iter().map(|m| m.estimated_tokens).collect();
@@ -922,16 +963,6 @@ async fn dispatch_batch(
         content_blocks.append(&mut event_blocks);
     }
     let packed_block_count = content_blocks.len();
-
-    // Ensure session exists.
-    if let Err(e) = target.ensure_session(&session_key).await {
-        let user_msg = format_user_error(&e.to_string());
-        let _ = adapter
-            .send_message(thread_channel, &format!("⚠️ {user_msg}"))
-            .await;
-        error!("pool error in dispatch_batch: {e}");
-        return;
-    }
 
     let reactions_config = target.reactions_config().clone();
     let reactions = Arc::new(StatusReactionController::new(
@@ -999,6 +1030,21 @@ async fn dispatch_batch(
         senders             = ?senders,
         "batch dispatched",
     );
+}
+
+/// Separate the messages that may run in this turn from resume-only messages
+/// that must be dropped. Resume-only messages run only when the session
+/// continues existing work (`Reused` / `Resumed`); when the session was just
+/// created for an ordinary message in the same batch, or no session is
+/// available, they are returned as `skipped`. Order is preserved.
+fn split_resume_only(
+    batch: Vec<BufferedMessage>,
+    acquired: SessionAcquire,
+) -> (Vec<BufferedMessage>, Vec<BufferedMessage>) {
+    if acquired.is_existing() {
+        return (batch, Vec::new());
+    }
+    batch.into_iter().partition(|m| !m.resume_only)
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,8 +1607,14 @@ mod tests {
         calls: Mutex<Vec<RecordedDispatch>>,
         /// Block counts of recorded `steer_prompt_blocks` invocations.
         steers: Mutex<Vec<usize>>,
-        /// If set, `ensure_session` returns this error once.
+        /// If set, `acquire_session` returns this error once.
         ensure_err: Mutex<Option<String>>,
+        /// Result `acquire_session` reports for the thread's session.
+        /// `Created` / `Unavailable` follow `allow_new` like the real pool:
+        /// with `allow_new == false` a missing session is `Unavailable`.
+        session: Mutex<SessionAcquire>,
+        /// `allow_new` of each `acquire_session` call.
+        acquires: Mutex<Vec<bool>>,
         /// If set, `stream_prompt_blocks` returns this error once.
         stream_err: Mutex<Option<String>>,
         /// If set, `steer_prompt_blocks` returns this error once.
@@ -1576,6 +1628,8 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 steers: Mutex::new(Vec::new()),
                 ensure_err: Mutex::new(None),
+                session: Mutex::new(SessionAcquire::Reused),
+                acquires: Mutex::new(Vec::new()),
                 stream_err: Mutex::new(None),
                 steer_err: Mutex::new(None),
             }
@@ -1596,11 +1650,22 @@ mod tests {
             &self.reactions
         }
 
-        async fn ensure_session(&self, _session_key: &str) -> Result<()> {
+        async fn acquire_session(
+            &self,
+            _session_key: &str,
+            allow_new: bool,
+        ) -> Result<SessionAcquire> {
+            self.acquires.lock().unwrap().push(allow_new);
             if let Some(msg) = self.ensure_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
             }
-            Ok(())
+            Ok(match *self.session.lock().unwrap() {
+                SessionAcquire::Created | SessionAcquire::Unavailable if !allow_new => {
+                    SessionAcquire::Unavailable
+                }
+                SessionAcquire::Unavailable => SessionAcquire::Created,
+                existing => existing,
+            })
         }
 
         async fn stream_prompt_blocks(
@@ -1701,6 +1766,7 @@ mod tests {
             estimated_tokens: tokens,
             other_bot_present: false,
             spool_id: None,
+            resume_only: false,
         }
     }
 
@@ -1719,6 +1785,7 @@ mod tests {
             trigger_msg: msg.trigger_msg.clone(),
             estimated_tokens: msg.estimated_tokens,
             other_bot_present: msg.other_bot_present,
+            resume_only: msg.resume_only,
             enqueued_at_ms: now_ms(),
         })
     }
@@ -2122,5 +2189,164 @@ mod tests {
             set.lock().unwrap().is_empty(),
             "guard drop must clear the flag"
         );
+    }
+
+    // --- resume-only (trusted-bot notice) dispatch ---
+
+    fn notice_msg(prompt: &str) -> BufferedMessage {
+        BufferedMessage {
+            resume_only: true,
+            ..make_msg(prompt, 10)
+        }
+    }
+
+    /// Run `msgs` through `consumer_loop` against `mock`, all in one batch.
+    async fn run_consumer_with_target(
+        mock: Arc<MockDispatchTarget>,
+        msgs: Vec<BufferedMessage>,
+    ) -> Vec<RecordedDispatch> {
+        let target: Arc<dyn DispatchTarget> = mock.clone();
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(msgs.len().max(1));
+        for m in msgs {
+            tx.send(m).await.unwrap();
+        }
+        drop(tx);
+        consumer_loop(
+            "mock:T".into(),
+            make_channel("T"),
+            rx,
+            target,
+            adapter,
+            10,
+            24_000,
+            Duration::from_secs(60),
+            Arc::new(Mutex::new(InFlightSet::new())),
+            Arc::new(Mutex::new(ActiveReactions::new())),
+            None,
+        )
+        .await;
+        mock.calls()
+    }
+
+    #[tokio::test]
+    async fn resume_only_notice_continues_existing_session() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        *mock.session.lock().unwrap() = SessionAcquire::Reused;
+        let calls = run_consumer_with_target(mock.clone(), vec![notice_msg("job done")]).await;
+        assert_eq!(*mock.acquires.lock().unwrap(), [false]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].block_count, 2);
+    }
+
+    #[tokio::test]
+    async fn resume_only_notice_without_session_is_dropped() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        *mock.session.lock().unwrap() = SessionAcquire::Unavailable;
+        let calls = run_consumer_with_target(mock.clone(), vec![notice_msg("job done")]).await;
+        assert_eq!(*mock.acquires.lock().unwrap(), [false]);
+        assert!(calls.is_empty(), "no turn may run for the notice");
+    }
+
+    /// An ordinary message may start a new session, but a notice in the same
+    /// batch must not ride along into that new session.
+    #[tokio::test]
+    async fn resume_only_notice_is_not_sent_into_a_new_session() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        *mock.session.lock().unwrap() = SessionAcquire::Unavailable;
+        let calls = run_consumer_with_target(
+            mock.clone(),
+            vec![notice_msg("job done"), make_msg("human request", 10)],
+        )
+        .await;
+        assert_eq!(*mock.acquires.lock().unwrap(), [true]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].block_count, 2, "only the ordinary message is sent");
+    }
+
+    #[tokio::test]
+    async fn resume_only_flag_survives_the_spool() {
+        let path = spool_temp_path("resume-only");
+        let spool = QueueSpool::open_at(path.clone());
+        persist_msg(&spool, &notice_msg("job done"));
+        let replayed = QueueSpool::open_at(path.clone()).entries();
+        assert_eq!(replayed.len(), 1);
+        assert!(replayed[0].resume_only);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Production dispatch path: `consumer_loop` → `dispatch_batch` →
+    /// `AdapterRouter` → `SessionPool`, driving a fake ACP agent.
+    #[cfg(unix)]
+    async fn run_notice_through_router(env: &[(&str, &str)], saved: bool) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::acp::pool::tests::fake_pool_with_saved(
+            dir.path(),
+            env,
+            saved,
+        ));
+        let router = Arc::new(AdapterRouter::new(
+            pool,
+            Default::default(),
+            Default::default(),
+            crate::markdown::TableMode::Off,
+            30,
+            Default::default(),
+            dir.path().to_string_lossy().into_owned(),
+        ));
+        let target: Arc<dyn DispatchTarget> = router;
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let channel = ChannelRef {
+            platform: "discord".into(),
+            channel_id: "thread".into(),
+            thread_id: None,
+            parent_id: None,
+            origin_event_id: None,
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(1);
+        tx.send(notice_msg("job done")).await.unwrap();
+        drop(tx);
+        consumer_loop(
+            "discord:thread".into(),
+            channel,
+            rx,
+            target,
+            adapter,
+            10,
+            24_000,
+            Duration::from_secs(60),
+            Arc::new(Mutex::new(InFlightSet::new())),
+            Arc::new(Mutex::new(ActiveReactions::new())),
+            None,
+        )
+        .await;
+        crate::acp::pool::tests::agent_log(dir.path())
+    }
+
+    /// A thread with only post history (no saved session): no agent process,
+    /// no `session/new`, no prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notice_in_thread_without_session_starts_nothing() {
+        let log = run_notice_through_router(&[("FAKE_LOAD", "ok")], false).await;
+        assert!(log.is_empty(), "agent log: {log:?}");
+    }
+
+    /// Restore failure: the saved session cannot be loaded, so the notice is
+    /// dropped instead of creating a new session or prompting.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notice_with_failed_restore_creates_no_session() {
+        let log = run_notice_through_router(&[("FAKE_LOAD", "reject")], true).await;
+        assert_eq!(log, ["1 initialize", "1 session/load"]);
+    }
+
+    /// Existing work: the saved session is restored and the notice is
+    /// delivered into it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn notice_resumes_saved_session() {
+        let log = run_notice_through_router(&[("FAKE_LOAD", "ok")], true).await;
+        assert_eq!(log, ["1 initialize", "1 session/load", "1 session/prompt"]);
     }
 }
