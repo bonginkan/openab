@@ -1,0 +1,26 @@
+# Informational compatibility check; policy approval is required before merging
+# the change that separates this from the regular agent smoke matrix.
+name: Hermes Compatibility Smoke Test
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile.hermes'
+  workflow_dispatch:
+  schedule:
+    - cron: '23 4 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  hermes-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Smoke test Hermes
+        uses: ./.github/actions/agent-smoke
+        with:
+          dockerfile: Dockerfile.hermes
+          suffix: '-hermes'
+          agent: hermes-acp
