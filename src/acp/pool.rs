@@ -15,6 +15,7 @@ type CancelHandle = (
     String,
     Arc<AtomicU64>,
     PendingMap,
+    bool,
 );
 
 /// Combined state protected by a single lock to prevent deadlocks.
@@ -23,7 +24,8 @@ struct PoolState {
     /// Active connections: thread_key → AcpConnection handle.
     active: HashMap<String, Arc<Mutex<AcpConnection>>>,
     /// Lock-free side-channel handles:
-    /// thread_key -> (stdin, session_id, request_id_allocator, pending_registry).
+    /// thread_key -> (stdin, session_id, request_id_allocator, pending_registry,
+    /// supports_steering).
     /// Stored separately so cancel can work without locking the connection.
     cancel_handles: HashMap<String, CancelHandle>,
     /// Suspended sessions: thread_key → ACP sessionId.
@@ -242,6 +244,7 @@ impl SessionPool {
         let request_id_allocator = new_conn.request_id_allocator();
         let pending_handle = new_conn.pending_handle();
         let cancel_session_id = new_conn.acp_session_id.clone().unwrap_or_default();
+        let supports_steering = new_conn.supports_steering;
         let new_conn = Arc::new(Mutex::new(new_conn));
 
         let mut state = self.state.write().await;
@@ -305,6 +308,7 @@ impl SessionPool {
                     cancel_session_id,
                     request_id_allocator,
                     pending_handle,
+                    supports_steering,
                 ),
             );
         }
@@ -372,7 +376,7 @@ impl SessionPool {
     /// Cancel the current in-flight operation for a session.
     /// Uses pre-stored cancel handles to avoid locking the connection (which is held during streaming).
     pub async fn cancel_session(&self, thread_id: &str) -> Result<()> {
-        let (stdin, session_id, _, _) = {
+        let (stdin, session_id, _, _, _) = {
             let state = self.state.read().await;
             state
                 .cancel_handles
@@ -396,12 +400,14 @@ impl SessionPool {
 
     /// Forward a steer prompt to a session's agent without locking the connection.
     ///
-    /// Writes a `session/prompt` request directly to the agent's stdin via the same
+    /// Writes the steer request directly to the agent's stdin via the same
     /// lock-free `cancel_handles` path `cancel_session` uses. This lets a steer reach
     /// the agent while a turn is in flight — `with_connection` holds the per-connection
     /// `Mutex` for the entire turn, so the steer prompt cannot go through that path
-    /// concurrently. The patched codex-acp fork injects the prompt into the running
-    /// turn instead of starting a new one.
+    /// concurrently. Agents that advertise `_meta.steering.supported`
+    /// (claude-agent-acp) get `_session/steering`; others get a second
+    /// `session/prompt`, which the patched codex-acp fork injects into the
+    /// running turn instead of starting a new one.
     ///
     /// The request id is registered as silent pending so the agent's JSON-RPC
     /// response is consumed without being mistaken for the in-flight prompt's
@@ -412,7 +418,7 @@ impl SessionPool {
         thread_id: &str,
         content_blocks: &[crate::acp::ContentBlock],
     ) -> Result<()> {
-        let (stdin, session_id, next_id, pending) = {
+        let (stdin, session_id, next_id, pending, supports_steering) = {
             let state = self.state.read().await;
             state
                 .cancel_handles
@@ -423,17 +429,14 @@ impl SessionPool {
         let request_id = next_id.fetch_add(1, Ordering::Relaxed);
         let prompt_json: Vec<serde_json::Value> =
             content_blocks.iter().map(|b| b.to_json()).collect();
+        let method = crate::acp::connection::steer_method(supports_steering);
         let data = serde_json::to_string(&serde_json::json!({
             "jsonrpc": "2.0",
             "id": request_id,
-            "method": "session/prompt",
+            "method": method,
             "params": {"sessionId": session_id, "prompt": prompt_json},
         }))?;
-        tracing::info!(
-            session_id,
-            request_id,
-            "sending mid-turn steer session/prompt"
-        );
+        tracing::info!(session_id, request_id, method, "sending mid-turn steer");
         use tokio::io::AsyncWriteExt;
         let (resp_tx, resp_rx) = oneshot::channel();
         pending
@@ -462,6 +465,14 @@ impl SessionPool {
                         "mid-turn steer response resolved with error"
                     );
                 }
+                Ok(resp) if crate::acp::connection::steer_outcome_failed(resp.result.as_ref()) => {
+                    warn!(
+                        request_id,
+                        method,
+                        result = ?resp.result,
+                        "mid-turn steer rejected by agent"
+                    );
+                }
                 Ok(_) => {
                     tracing::debug!(request_id, "mid-turn steer response consumed");
                 }
@@ -484,7 +495,7 @@ impl SessionPool {
         // Send session/cancel via the lock-free stdin handle first.
         // This stops in-flight streaming even while with_connection() holds the
         // connection mutex, so the old process finishes promptly.
-        if let Some((stdin, session_id, _, _)) = {
+        if let Some((stdin, session_id, _, _, _)) = {
             let state = self.state.read().await;
             state.cancel_handles.get(thread_id).cloned()
         } {

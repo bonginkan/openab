@@ -120,6 +120,11 @@ pub struct AcpConnection {
     notify_tx: Arc<Mutex<Option<mpsc::UnboundedSender<JsonRpcMessage>>>>,
     pub acp_session_id: Option<String>,
     pub supports_load_session: bool,
+    /// Whether the agent advertised `_meta.steering.supported` in its
+    /// `initialize` result. Such agents (claude-agent-acp) take a mid-turn
+    /// steer through `_session/steering`; a second `session/prompt` would end
+    /// the running turn instead.
+    pub supports_steering: bool,
     pub config_options: Vec<ConfigOption>,
     pub last_active: Instant,
     pub session_reset: bool,
@@ -438,6 +443,7 @@ impl AcpConnection {
             notify_tx,
             acp_session_id: None,
             supports_load_session: false,
+            supports_steering: false,
             config_options: Vec::new(),
             last_active: Instant::now(),
             session_reset: false,
@@ -512,9 +518,11 @@ impl AcpConnection {
             .and_then(|c| c.get("loadSession"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        self.supports_steering = steering_supported(result);
         info!(
             agent = agent_name,
             load_session = self.supports_load_session,
+            steering = self.supports_steering,
             "initialized"
         );
         Ok(())
@@ -748,10 +756,70 @@ impl Drop for AcpConnection {
     }
 }
 
+/// True when an `initialize` result carries `_meta.steering.supported: true`.
+pub(crate) fn steering_supported(result: Option<&Value>) -> bool {
+    result
+        .and_then(|r| r.get("_meta"))
+        .and_then(|m| m.get("steering"))
+        .and_then(|s| s.get("supported"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// JSON-RPC method for a mid-turn steer: `_session/steering` for agents that
+/// advertise it, otherwise a second `session/prompt` (patched codex-acp).
+pub(crate) fn steer_method(supports_steering: bool) -> &'static str {
+    if supports_steering {
+        "_session/steering"
+    } else {
+        "session/prompt"
+    }
+}
+
+/// True when a steer response reports `outcome: "failed"`. `_session/steering`
+/// signals a rejected steer this way in a successful JSON-RPC result, so it
+/// must be treated as a failure alongside JSON-RPC errors.
+pub(crate) fn steer_outcome_failed(result: Option<&Value>) -> bool {
+    result
+        .and_then(|r| r.get("outcome"))
+        .and_then(|v| v.as_str())
+        == Some("failed")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{build_agent_env, build_permission_response, pick_best_option};
+    use super::{
+        build_agent_env, build_permission_response, pick_best_option, steer_method,
+        steer_outcome_failed, steering_supported,
+    };
     use serde_json::json;
+
+    #[test]
+    fn steering_supported_reads_initialize_meta() {
+        let yes = json!({"_meta": {"steering": {"supported": true}}});
+        let no = json!({"_meta": {"steering": {"supported": false}}});
+        let absent = json!({"agentCapabilities": {"loadSession": true}});
+        assert!(steering_supported(Some(&yes)));
+        assert!(!steering_supported(Some(&no)));
+        assert!(!steering_supported(Some(&absent)));
+        assert!(!steering_supported(None));
+    }
+
+    #[test]
+    fn steer_outcome_failed_detects_rejected_steer() {
+        assert!(steer_outcome_failed(Some(&json!({"outcome": "failed"}))));
+        assert!(!steer_outcome_failed(Some(&json!({"outcome": "injected"}))));
+        assert!(!steer_outcome_failed(Some(
+            &json!({"stopReason": "end_turn"})
+        )));
+        assert!(!steer_outcome_failed(None));
+    }
+
+    #[test]
+    fn steer_method_keeps_session_prompt_without_steering() {
+        assert_eq!(steer_method(true), "_session/steering");
+        assert_eq!(steer_method(false), "session/prompt");
+    }
 
     #[test]
     fn picks_allow_always_over_other_options() {
