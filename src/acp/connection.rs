@@ -776,11 +776,21 @@ pub(crate) fn steer_method(supports_steering: bool) -> &'static str {
     }
 }
 
+/// True when a steer response reports `outcome: "failed"`. `_session/steering`
+/// signals a rejected steer this way in a successful JSON-RPC result, so it
+/// must be treated as a failure alongside JSON-RPC errors.
+pub(crate) fn steer_outcome_failed(result: Option<&Value>) -> bool {
+    result
+        .and_then(|r| r.get("outcome"))
+        .and_then(|v| v.as_str())
+        == Some("failed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         build_agent_env, build_permission_response, pick_best_option, steer_method,
-        steering_supported,
+        steer_outcome_failed, steering_supported,
     };
     use serde_json::json;
 
@@ -793,6 +803,16 @@ mod tests {
         assert!(!steering_supported(Some(&no)));
         assert!(!steering_supported(Some(&absent)));
         assert!(!steering_supported(None));
+    }
+
+    #[test]
+    fn steer_outcome_failed_detects_rejected_steer() {
+        assert!(steer_outcome_failed(Some(&json!({"outcome": "failed"}))));
+        assert!(!steer_outcome_failed(Some(&json!({"outcome": "injected"}))));
+        assert!(!steer_outcome_failed(Some(
+            &json!({"stopReason": "end_turn"})
+        )));
+        assert!(!steer_outcome_failed(None));
     }
 
     #[test]

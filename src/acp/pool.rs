@@ -465,6 +465,14 @@ impl SessionPool {
                         "mid-turn steer response resolved with error"
                     );
                 }
+                Ok(resp) if crate::acp::connection::steer_outcome_failed(resp.result.as_ref()) => {
+                    warn!(
+                        request_id,
+                        method,
+                        result = ?resp.result,
+                        "mid-turn steer rejected by agent"
+                    );
+                }
                 Ok(_) => {
                     tracing::debug!(request_id, "mid-turn steer response consumed");
                 }
