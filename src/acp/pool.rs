@@ -439,18 +439,29 @@ impl SessionPool {
         tracing::info!(session_id, request_id, method, "sending mid-turn steer");
         use tokio::io::AsyncWriteExt;
         let (resp_tx, resp_rx) = oneshot::channel();
-        pending
-            .lock()
-            .await
-            .insert(request_id, PendingResponse::silent(resp_tx));
+        // Take the writer first and check the turn while holding it, so the turn
+        // cannot end between the check and the write while this waits for stdin.
+        let mut w = stdin.lock().await;
+        {
+            // The dispatcher keeps a turn "in flight" until its answer is posted,
+            // but the agent's turn ends when it answers the prompt. A steer sent
+            // after that has no turn to join: claude-agent-acp drops it and a
+            // codex-acp starts an unread turn of its own. Refuse it so the caller
+            // buffers the message for the next turn instead.
+            let mut map = pending.lock().await;
+            if !crate::acp::connection::agent_turn_open(&map) {
+                return Err(anyhow!("agent turn already ended for thread {thread_id}"));
+            }
+            map.insert(request_id, PendingResponse::silent(resp_tx));
+        }
 
         let write_result: std::io::Result<()> = async {
-            let mut w = stdin.lock().await;
             w.write_all(data.as_bytes()).await?;
             w.write_all(b"\n").await?;
             w.flush().await
         }
         .await;
+        drop(w);
         if let Err(e) = write_result {
             pending.lock().await.remove(&request_id);
             return Err(e.into());
@@ -718,6 +729,7 @@ while IFS= read -r line; do
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","_meta":{"jetbrains":{"air":{"version":1,"phase":"commentary"}}},"content":{"type":"text","text":"checkpoint during the wait"}}}}\n' "$sid"
         sleep 3
       fi
+      if [ -n "$FAKE_PROMPT_SLEEP" ]; then sleep "$FAKE_PROMPT_SLEEP"; fi
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer from %s"}}}}\n' "$sid" "$n"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
   esac
@@ -798,6 +810,127 @@ done
             .lines()
             .map(str::to_string)
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_after_the_agent_answered_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]);
+
+        pool.get_or_create(THREAD).await.unwrap();
+        prompt_once(&pool).await;
+
+        let steer = vec![crate::acp::ContentBlock::Text {
+            text: "late".into(),
+        }];
+        assert!(pool.steer_session(THREAD, &steer).await.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            agent_log(dir.path()),
+            ["1 initialize", "1 session/load", "1 session/prompt"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_while_the_agent_turn_runs_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_PROMPT_SLEEP", "1")],
+        );
+
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let (mut rx, request_id) = conn
+            .lock()
+            .await
+            .session_prompt(vec![crate::acp::ContentBlock::Text { text: "hi".into() }])
+            .await
+            .unwrap();
+
+        let steer = vec![crate::acp::ContentBlock::Text {
+            text: "more".into(),
+        }];
+        pool.steer_session(THREAD, &steer).await.unwrap();
+
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("prompt timed out")
+                .expect("agent closed the prompt stream");
+            if msg.id == Some(request_id) {
+                break;
+            }
+        }
+        conn.lock().await.prompt_done().await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            agent_log(dir.path()),
+            [
+                "1 initialize",
+                "1 session/load",
+                "1 session/prompt",
+                "1 session/prompt"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_waiting_for_stdin_when_the_turn_ends_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_PROMPT_SLEEP", "1")],
+        );
+
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let (mut rx, request_id) = conn
+            .lock()
+            .await
+            .session_prompt(vec![crate::acp::ContentBlock::Text { text: "hi".into() }])
+            .await
+            .unwrap();
+
+        // Hold the writer so the steer waits for it while the turn is still open.
+        let stdin = pool
+            .state
+            .read()
+            .await
+            .cancel_handles
+            .get(THREAD)
+            .cloned()
+            .unwrap()
+            .0;
+        let held = stdin.lock().await;
+        let steer_pool = std::sync::Arc::new(pool);
+        let steering = {
+            let pool = steer_pool.clone();
+            tokio::spawn(async move {
+                let steer = vec![crate::acp::ContentBlock::Text {
+                    text: "late".into(),
+                }];
+                pool.steer_session(THREAD, &steer).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("prompt timed out")
+                .expect("agent closed the prompt stream");
+            if msg.id == Some(request_id) {
+                break;
+            }
+        }
+        drop(held);
+
+        assert!(steering.await.unwrap().is_err());
+        conn.lock().await.prompt_done().await;
     }
 
     #[cfg(unix)]

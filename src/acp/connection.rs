@@ -137,6 +137,9 @@ pub(crate) type PendingMap = Arc<Mutex<HashMap<u64, PendingResponse>>>;
 pub(crate) struct PendingResponse {
     tx: oneshot::Sender<JsonRpcMessage>,
     forward_to_subscriber: bool,
+    /// The `session/prompt` that drives the running turn. Its entry leaves the
+    /// map when the agent answers it, i.e. when the agent's turn has ended.
+    prompt_turn: bool,
 }
 
 impl PendingResponse {
@@ -144,6 +147,7 @@ impl PendingResponse {
         Self {
             tx,
             forward_to_subscriber: true,
+            prompt_turn: false,
         }
     }
 
@@ -151,8 +155,23 @@ impl PendingResponse {
         Self {
             tx,
             forward_to_subscriber: false,
+            prompt_turn: false,
         }
     }
+
+    pub(crate) fn prompt_turn(tx: oneshot::Sender<JsonRpcMessage>) -> Self {
+        Self {
+            tx,
+            forward_to_subscriber: true,
+            prompt_turn: true,
+        }
+    }
+}
+
+/// True while the agent has not yet answered the `session/prompt` of the
+/// running turn. After that answer the agent has no turn to take a steer into.
+pub(crate) fn agent_turn_open(pending: &HashMap<u64, PendingResponse>) -> bool {
+    pending.values().any(|p| p.prompt_turn)
 }
 
 /// Build the final set of env vars for the agent subprocess.
@@ -646,7 +665,7 @@ impl AcpConnection {
         self.pending
             .lock()
             .await
-            .insert(id, PendingResponse::forwarding(resp_tx));
+            .insert(id, PendingResponse::prompt_turn(resp_tx));
 
         self.send_raw(&data).await?;
         Ok((rx, id))
