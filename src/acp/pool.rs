@@ -877,6 +877,7 @@ done
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn steer_waiting_for_stdin_when_the_turn_ends_is_refused() {
         let dir = tempfile::tempdir().unwrap();
