@@ -1950,6 +1950,7 @@ async fn handle_message(
             allowed_channels,
         )
         .await,
+        monitor_notice: None,
     };
 
     let trigger_msg = MessageRef {
@@ -2020,6 +2021,7 @@ async fn handle_message(
         estimated_tokens,
         other_bot_present,
         spool_id: None,
+        resume_only: false,
     };
     match dispatcher
         .submit(thread_key, thread_channel, adapter_dyn, buf_msg)

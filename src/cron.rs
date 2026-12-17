@@ -713,6 +713,7 @@ async fn fire_cronjob(
         message_id: None,  // cron jobs don't originate from a message
         receiver_id: None, // cron jobs are self-triggered, no external receiver
         recovered_context: None,
+        monitor_notice: None,
     };
     let sender_json = match serde_json::to_string(&sender) {
         Ok(j) => j,

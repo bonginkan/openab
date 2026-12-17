@@ -174,6 +174,64 @@ ID validation failures stop startup. Restart the process after registry changes.
 Keep trusted collaborators that are not registered Agent Office identities in
 `trusted_bot_ids`; URL entries merge with those explicit exceptions.
 
+### `trusted_webhook_application_ids`
+
+A webhook post carries the webhook's own ID as its author ID, so each webhook
+normally needs its own `trusted_bot_ids` entry. When a trusted application
+creates a webhook per channel, list the application instead:
+
+```toml
+trusted_webhook_application_ids = ["123456789012345678"]
+```
+
+A bot-authored message then also passes when it has a `webhook_id` and its
+`application_id` is listed. The display name is never used. The application ID
+alone (without `webhook_id`) does not pass. Empty (default) = no change; this
+setting only widens a non-empty `trusted_bot_ids`.
+
+A post admitted this way is a **monitor notice**, not an ordinary bot message:
+
+- It is processed only inside a thread where this bot already works (the bot
+  owns the thread or has posted in it). A post in a top-level channel, in a
+  thread the bot is not part of, or in a DM is dropped with the ingress audit
+  decision `monitor_notice_out_of_scope`, so it never opens a thread.
+- It only continues existing work. The dispatcher reuses the thread's live
+  session or restores its saved session (`session/load`). When the thread has
+  no session, or the restore fails, the notice is dropped: no `session/new`
+  runs and the text is never sent as an ordinary prompt. If an ordinary
+  message in the same batch starts a new session, the notice is left out of
+  that turn. The restriction is kept in the durable queue across restarts.
+- Attachments are ignored; only the text is forwarded.
+- `sender_context` carries `monitor_notice` with `basis:
+  "webhook_application"`, the Discord-assigned `webhook_id` and
+  `application_id`, `scope: "reply_and_resume_existing_work"`,
+  `may_start_new_work: false` and `grants_approval: false`. Agents should only
+  reply to the notice and resume the work already running in that thread.
+
+A webhook whose own ID is listed in `trusted_bot_ids` keeps the ordinary
+trusted-bot path.
+
+### `trusted_bot_role_ids`
+
+Admits a bot account that is not in `trusted_bot_ids` when it holds one of the
+listed roles in the guild where it posted:
+
+```toml
+trusted_bot_role_ids = ["123456789012345678"]
+```
+
+- The role is checked with the Discord REST guild-member lookup
+  (`GET /guilds/{guild_id}/members/{user_id}`), not the display name. Results
+  are cached for 60 seconds; a lookup error rejects the message and is not
+  cached.
+- Webhook posts never match (a webhook has no guild membership), and DMs never
+  match.
+- An admitted message is a monitor notice with the same limits as above;
+  `monitor_notice` carries `basis: "guild_role"` and the matching `role_id`.
+- Anyone who can grant the role can make a new bot trusted. Enable this only
+  for a role that a small, trusted set of people can grant (the role must sit
+  above every role that has Manage Roles, except those people's).
+
 ### `allowed_role_ids`
 
 Role IDs that trigger the bot, same as a direct @mention. This enables users to invoke multiple bots simultaneously with a single role mention (e.g. `@AllBots review this`).

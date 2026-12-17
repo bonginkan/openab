@@ -388,6 +388,19 @@ pub struct DiscordConfig {
     /// Bearer token sent only to `trusted_bot_ids_url`. Required when the URL
     /// is configured and bot messages are enabled.
     pub trusted_bot_ids_url_bearer_token: Option<String>,
+    /// Application IDs whose webhook messages pass the bot gate. A message is
+    /// accepted only when it carries a `webhook_id` and its `application_id`
+    /// is listed, so webhooks created later by a trusted application need no
+    /// per-webhook registration. Extends `trusted_bot_ids`; empty = no change.
+    #[serde(default)]
+    pub trusted_webhook_application_ids: Vec<String>,
+    /// Guild role IDs that admit a bot account not listed in
+    /// `trusted_bot_ids`. The role is checked through the Discord REST API
+    /// (guild member lookup), and such a message is handled as a monitor
+    /// notice. Only list roles that a small, trusted set of people can grant.
+    /// Extends `trusted_bot_ids`; empty = no change.
+    #[serde(default)]
+    pub trusted_bot_role_ids: Vec<String>,
     #[serde(default)]
     pub allow_user_messages: AllowUsers,
     /// Max bot turns **within `bot_turn_window_secs`** before throttling.
