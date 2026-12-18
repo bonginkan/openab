@@ -33,6 +33,8 @@ exec jq -r 'select(.channel == "slack" and .channel_id == "C123") | "Use UTC for
 - **Limits** are 1–60 seconds per invocation (default 60), covering source resolution, I/O and process exit, and 16 KiB of stdout before escaping. Blank output adds nothing. Oversize output, invalid UTF-8, nonzero exit, I/O errors or a timeout discard the entire output. Stderr is discarded. With `warn`, OpenAB forwards the original request. With `abort` (default), only that request stops.
 - **Delivery** runs the hook for each Discord, Slack, gateway and cron request, including each arrival in a batch. An unsuccessful steer reuses the same context when queued. A public steer quote excludes the injected block. The durable queue stores the original input, so a restart runs the hook again on replay. Keep the script idempotent.
 
+Finish all work before returning. OpenAB stops remaining workers in the hook's Unix process group or Windows Job Object on exit, timeout or cancellation. On Unix, scripts must keep their workers in the group. On Windows, a hook that cannot join the job fails before its script runs.
+
 ## Configuration
 
 Each hook supports exactly **one** script source:

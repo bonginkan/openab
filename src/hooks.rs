@@ -8,6 +8,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tracing::{error, info, warn};
 
+#[cfg(windows)]
+mod windows;
+
 /// Maximum size for a remote hook script (1 MiB).
 const MAX_SCRIPT_SIZE: usize = 1024 * 1024;
 const MAX_PROMPT_BYTES: usize = 16 * 1024;
@@ -281,18 +284,59 @@ pub async fn pre_prompt(
     }
 }
 
-// Keep the child unreaped until both pipes are done. On timeout or cancellation
-// a shell may still have a worker holding the stdout pipe open.
+// On Unix, keep the leader unreaped until its group has been stopped, even
+// when a timeout or cancellation interrupts pipe I/O.
 struct PromptChild(tokio::process::Child);
 
 #[cfg(unix)]
-impl Drop for PromptChild {
-    fn drop(&mut self) {
+impl PromptChild {
+    fn stop_group(&self) {
         if let Some(pid) = self.0.id() {
             // SAFETY: process_group(0) makes this unreaped child the leader
             // of its own group. A negative pid targets only that group.
             unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
         }
+    }
+
+    // Observe exit without reaping the leader. Killing the group *after*
+    // wait() could target a reused PID.
+    async fn finish_group(&self) -> std::io::Result<()> {
+        let pid = self.0.id().expect("prompt child not yet waited");
+        loop {
+            // SAFETY: waitid writes a siginfo_t for this particular child.
+            // Zero initialization also covers platforms that leave si_pid
+            // untouched when WNOHANG reports no exit.
+            let exited = unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                let rc = libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                );
+                if rc == -1 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() != std::io::ErrorKind::Interrupted {
+                        return Err(err);
+                    }
+                    false
+                } else {
+                    info.si_pid() == pid as libc::pid_t
+                }
+            };
+            if exited {
+                self.stop_group();
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PromptChild {
+    fn drop(&mut self) {
+        self.stop_group();
     }
 }
 
@@ -303,6 +347,8 @@ async fn prompt_output(hook: &HookConfig, sender_json: &str) -> anyhow::Result<S
     let mut cmd = base_command(&script.path);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     let mut child = PromptChild(
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -310,6 +356,8 @@ async fn prompt_output(hook: &HookConfig, sender_json: &str) -> anyhow::Result<S
             .kill_on_drop(true)
             .spawn()?,
     );
+    #[cfg(windows)]
+    let job = windows::contain_and_resume(&child.0)?;
     let mut stdin = child.0.stdin.take().unwrap();
     let stdout = child.0.stdout.take().unwrap();
     // Drain concurrently: the script may write before it consumes a large
@@ -331,8 +379,16 @@ async fn prompt_output(hook: &HookConfig, sender_json: &str) -> anyhow::Result<S
         );
         String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("pre_prompt stdout is not UTF-8"))
     };
-    let (_, output) = tokio::try_join!(write, read)?;
-    let status = child.0.wait().await?;
+    // A worker can inherit stdout. Don't wait for EOF before stopping it.
+    let wait = async move {
+        #[cfg(unix)]
+        child.finish_group().await?;
+        let status = child.0.wait().await?;
+        #[cfg(windows)]
+        drop(job);
+        Ok::<_, anyhow::Error>(status)
+    };
+    let (_, output, status) = tokio::try_join!(write, read, wait)?;
     anyhow::ensure!(status.success(), "pre_prompt exited with {status}");
     Ok(output)
 }
@@ -595,6 +651,70 @@ mod tests {
             hook.on_failure = OnFailure::Warn;
             assert!(pre_prompt(Some(&hook), "{}").await.unwrap().is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_prompt_cleans_up_workers_after_parent_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut inherited =
+            hook_with_inline("#!/bin/sh\ncat >/dev/null\nsleep 30 &\necho done\nexit 0\n");
+        inherited.timeout_seconds = 2;
+        assert!(pre_prompt(Some(&inherited), "{}")
+            .await
+            .unwrap()
+            .unwrap()
+            .contains("done"));
+        for (code, policy) in [
+            (0, OnFailure::Abort),
+            (7, OnFailure::Abort),
+            (7, OnFailure::Warn),
+        ] {
+            let marker = dir.path().join(format!("late-{code}-{policy:?}"));
+            let mut hook = hook_with_inline(&format!(
+                "#!/bin/sh\ncat >/dev/null\n(sleep 3; touch '{}') </dev/null >/dev/null 2>&1 &\necho ok\nexit {code}\n",
+                marker.display()
+            ));
+            hook.on_failure = policy;
+            hook.timeout_seconds = 2;
+            let result = pre_prompt(Some(&hook), "{}").await;
+            if code == 0 {
+                assert!(result.unwrap().unwrap().contains("ok"));
+            } else if policy == OnFailure::Warn {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(3300)).await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pre_prompt_closes_job_after_parent_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        for code in [0, 7] {
+            let worker = dir.path().join(format!("worker-{code}.cmd"));
+            std::fs::write(
+                &worker,
+                "@ping -n 4 127.0.0.1 >nul\r\n@echo late > \"%~dp0late\"\r\n",
+            )
+            .unwrap();
+            let mut hook = hook_with_inline(&format!(
+                "@echo off\r\nset /p sender=\r\nstart \"\" /b cmd.exe /d /c call \"{}\" <nul >nul 2>&1\r\nif errorlevel 1 exit /b 99\r\necho ok\r\nexit /b {code}\r\n",
+                worker.display()
+            ));
+            hook.timeout_seconds = 2;
+            let result = pre_prompt(Some(&hook), "{}").await;
+            if code == 0 {
+                assert!(result.unwrap().unwrap().contains("ok"));
+            } else {
+                assert!(result.unwrap_err().to_string().contains("7"));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert!(!dir.path().join("late").exists());
     }
 
     #[cfg(unix)]

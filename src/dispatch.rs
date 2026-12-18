@@ -1656,6 +1656,7 @@ mod tests {
     #[derive(Clone)]
     struct RecordedDispatch {
         block_count: usize,
+        #[cfg(unix)]
         blocks: Vec<ContentBlock>,
         other_bot_present: bool,
     }
@@ -1725,6 +1726,7 @@ mod tests {
         ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 block_count: content_blocks.len(),
+                #[cfg(unix)]
                 blocks: content_blocks,
                 other_bot_present,
             });
