@@ -4,7 +4,7 @@ use crate::acp::protocol::{
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
@@ -114,7 +114,7 @@ pub struct AcpConnection {
     _proc: Child,
     /// PID of the direct child, used as the process group ID for cleanup.
     child_pgid: Option<i32>,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<StdinWriter<ChildStdin>>,
     next_id: Arc<AtomicU64>,
     pending: PendingMap,
     notify_tx: Arc<Mutex<Option<mpsc::UnboundedSender<JsonRpcMessage>>>>,
@@ -130,6 +130,9 @@ pub struct AcpConnection {
     pub session_reset: bool,
     /// When the agent process was spawned; used to time startup.
     spawned_at: Instant,
+    /// Job Object holding the agent and its descendants; closing it ends them.
+    #[cfg(windows)]
+    _job: Option<job_object::JobObject>,
     _reader_handle: JoinHandle<()>,
     _stderr_handle: Option<JoinHandle<()>>,
 }
@@ -205,11 +208,13 @@ fn build_agent_env(
 /// Reader loop body: reads JSON-RPC messages from `reader`, auto-replies
 /// `session/request_permission` via `writer`, resolves pending responses,
 /// and forwards notifications + stale id-bearing messages to the active
-/// subscriber. Extracted as a free generic function so unit tests can drive
-/// it with `tokio::io::duplex()` halves instead of a real child process.
+/// subscriber. If a permission reply cannot be written in time the loop exits,
+/// so waiters see the connection as closed. Extracted as a free generic
+/// function so unit tests can drive it with `tokio::io::duplex()` halves
+/// instead of a real child process.
 pub(crate) async fn run_reader_loop<R, W>(
     reader: R,
-    writer: Arc<Mutex<W>>,
+    writer: Arc<StdinWriter<W>>,
     pending: PendingMap,
     notify_tx: Arc<Mutex<Option<mpsc::UnboundedSender<JsonRpcMessage>>>>,
 ) where
@@ -249,9 +254,10 @@ pub(crate) async fn run_reader_loop<R, W>(
                 info!(title, %outcome, "auto-respond permission");
                 let reply = JsonRpcResponse::new(id, outcome);
                 if let Ok(data) = serde_json::to_string(&reply) {
-                    let mut w = writer.lock().await;
-                    let _ = w.write_all(format!("{data}\n").as_bytes()).await;
-                    let _ = w.flush().await;
+                    if let Err(e) = writer.write_line(&data).await {
+                        error!("permission reply write failed: {e}");
+                        break;
+                    }
                 }
             }
             continue;
@@ -346,24 +352,134 @@ fn request_timeout(method: &str) -> std::time::Duration {
     std::time::Duration::from_secs(secs)
 }
 
-async fn write_line<W>(writer: &Mutex<W>, data: &str) -> Result<()>
+/// How long one write to the agent's stdin may take, from waiting for the
+/// writer through the flush. Only the write is bounded; how long the agent
+/// takes to answer is not.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The agent's stdin, shared by every writer (requests, prompts, cancel,
+/// steer, permission replies). Each line is written whole under the lock and
+/// bounded by a deadline.
+///
+/// A line that was started but not finished (the write failed, timed out, or
+/// its future was dropped) leaves a partial JSON-RPC line on the pipe, and the
+/// next line would be glued onto it. The writer is then poisoned: later writes
+/// fail at once without writing, and the connection reports itself not alive
+/// so the pool replaces it instead of reusing it.
+pub(crate) struct StdinWriter<W> {
+    inner: Mutex<W>,
+    poisoned: AtomicBool,
+    write_timeout_ms: AtomicU64,
+}
+
+/// Poisons the writer when dropped before `finished` is set, i.e. when a
+/// line write returned an error or was cancelled part way.
+struct PoisonUnlessFinished<'a> {
+    poisoned: &'a AtomicBool,
+    finished: bool,
+}
+
+impl Drop for PoisonUnlessFinished<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.poisoned.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+impl<W> StdinWriter<W>
 where
     W: AsyncWrite + Unpin,
 {
-    debug!(data = data.trim(), "acp_send");
-    let mut w = writer.lock().await;
-    w.write_all(data.as_bytes()).await?;
-    w.write_all(b"\n").await?;
-    w.flush().await?;
-    Ok(())
+    pub(crate) fn new(inner: W) -> Self {
+        Self::with_timeout(inner, WRITE_TIMEOUT)
+    }
+
+    pub(crate) fn with_timeout(inner: W, write_timeout: std::time::Duration) -> Self {
+        Self {
+            inner: Mutex::new(inner),
+            poisoned: AtomicBool::new(false),
+            write_timeout_ms: AtomicU64::new(write_timeout.as_millis() as u64),
+        }
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_write_timeout(&self, write_timeout: std::time::Duration) {
+        self.write_timeout_ms
+            .store(write_timeout.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, W> {
+        self.inner.lock().await
+    }
+
+    /// Write one line, bounded by the write timeout.
+    pub(crate) async fn write_line(&self, data: &str) -> Result<()> {
+        self.write_line_if(data, || std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Write one line, bounded by the write timeout. `check` runs after the
+    /// writer is taken and before anything is written; its error is returned
+    /// without writing.
+    pub(crate) async fn write_line_if<F, Fut>(&self, data: &str, check: F) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let timeout =
+            std::time::Duration::from_millis(self.write_timeout_ms.load(Ordering::SeqCst));
+        match tokio::time::timeout(timeout, self.write_unbounded(data, check)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow!(
+                "timeout writing to agent stdin after {}s",
+                timeout.as_secs()
+            )),
+        }
+    }
+
+    /// The write itself; callers bound it with a timeout.
+    async fn write_unbounded<F, Fut>(&self, data: &str, check: F) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        let mut w = self.inner.lock().await;
+        if self.is_poisoned() {
+            return Err(anyhow!(
+                "agent connection is unusable: an earlier write to its stdin did not complete"
+            ));
+        }
+        check().await?;
+        debug!(data = data.trim(), "acp_send");
+        let mut guard = PoisonUnlessFinished {
+            poisoned: &self.poisoned,
+            finished: false,
+        };
+        w.write_all(data.as_bytes()).await?;
+        w.write_all(b"\n").await?;
+        w.flush().await?;
+        guard.finished = true;
+        Ok(())
+    }
 }
 
 /// Send one JSON-RPC request and wait for its response. The stdin write and
 /// the response wait share one `timeout`, so an agent that stops reading its
 /// stdin cannot block the caller forever. The pending entry is removed on any
 /// failure so it does not leak. `on_written` runs once the request is flushed.
+///
+/// A write that fails or is cut off by the timeout poisons `writer` (see
+/// [`StdinWriter`]). A timeout after the line was fully written leaves the
+/// framing intact, so the connection stays usable: a late response finds no
+/// pending entry and goes down the stale-id path of the reader loop.
 pub(crate) async fn send_request_bounded<W>(
-    writer: &Mutex<W>,
+    writer: &StdinWriter<W>,
     pending: &PendingMap,
     id: u64,
     method: &str,
@@ -382,7 +498,11 @@ where
 
     let mut written = false;
     let exchange = async {
-        write_line(writer, data).await?;
+        // Bounded by this request's own timeout rather than the write timeout,
+        // so a stalled write surfaces as a `RequestTimeout`.
+        writer
+            .write_unbounded(data, || std::future::ready(Ok(())))
+            .await?;
         written = true;
         on_written();
         rx.await
@@ -508,10 +628,21 @@ impl AcpConnection {
             .spawn()
             .map_err(|e| anyhow!("failed to spawn {command}: {e}"))?;
         let child_pgid = proc.id().and_then(|pid| i32::try_from(pid).ok());
+        // Put the agent in a Job Object right after spawn so the processes it
+        // starts belong to it too. taskkill stays as the fallback.
+        #[cfg(windows)]
+        let job = match proc.raw_handle().map(job_object::JobObject::assign) {
+            Some(Ok(job)) => Some(job),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "could not put the agent in a job object");
+                None
+            }
+            None => None,
+        };
 
         let stdout = proc.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         let stdin = proc.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
-        let stdin = Arc::new(Mutex::new(stdin));
+        let stdin = Arc::new(StdinWriter::new(stdin));
 
         // Capture agent stderr and log it (ACP spec: agents MAY write to stderr
         // for logging; clients MAY capture or ignore it).
@@ -569,6 +700,8 @@ impl AcpConnection {
             last_active: Instant::now(),
             session_reset: false,
             spawned_at,
+            #[cfg(windows)]
+            _job: job,
             _reader_handle: reader_handle,
             _stderr_handle: stderr_handle,
         })
@@ -579,7 +712,7 @@ impl AcpConnection {
     }
 
     pub(crate) async fn send_raw(&self, data: &str) -> Result<()> {
-        write_line(&self.stdin, data).await
+        self.stdin.write_line(data).await
     }
 
     async fn send_request(&self, method: &str, params: Option<Value>) -> Result<JsonRpcMessage> {
@@ -705,6 +838,9 @@ impl AcpConnection {
                 }
                 info!(config_id, value, "config option set");
             }
+            // A write that did not complete left a partial line on stdin; a
+            // fallback on this connection would be glued onto it.
+            Err(e) if self.stdin.is_poisoned() => return Err(e),
             Err(_) => {
                 // Fall back: send as a slash command (e.g. "/model claude-sonnet-4")
                 let cmd = format!("/{config_id} {value}");
@@ -770,7 +906,11 @@ impl AcpConnection {
             .await
             .insert(id, PendingResponse::prompt_turn(resp_tx));
 
-        self.send_raw(&data).await?;
+        if let Err(e) = self.send_raw(&data).await {
+            self.pending.lock().await.remove(&id);
+            *self.notify_tx.lock().await = None;
+            return Err(e);
+        }
         Ok((rx, id))
     }
 
@@ -801,7 +941,7 @@ impl AcpConnection {
     }
 
     /// Return a clone of the stdin handle for lock-free cancel.
-    pub fn cancel_handle(&self) -> Arc<Mutex<ChildStdin>> {
+    pub(crate) fn cancel_handle(&self) -> Arc<StdinWriter<ChildStdin>> {
         Arc::clone(&self.stdin)
     }
 
@@ -815,8 +955,10 @@ impl AcpConnection {
         Arc::clone(&self.pending)
     }
 
+    /// False once the agent's output has closed, or once a write to its stdin
+    /// did not complete (the stream is then unusable; see [`StdinWriter`]).
     pub fn alive(&self) -> bool {
-        !self._reader_handle.is_finished()
+        !self._reader_handle.is_finished() && !self.stdin.is_poisoned()
     }
 
     /// Resume a previous session by ID. Returns Ok(()) if the agent accepted
@@ -840,6 +982,109 @@ impl AcpConnection {
         Ok(())
     }
 
+    /// Stop the agent and its descendants and wait until they have exited,
+    /// within [`STOP_TIMEOUT`]. Call this before starting a replacement agent,
+    /// so the old one is not still running when the new one starts. An error
+    /// means the exit was not confirmed and no replacement should be started.
+    pub(crate) async fn stop(&mut self) -> Result<()> {
+        self.stop_within(STOP_TIMEOUT).await
+    }
+
+    pub(crate) async fn stop_within(&mut self, bound: std::time::Duration) -> Result<()> {
+        match tokio::time::timeout(bound, self.terminate_and_wait()).await {
+            Ok(Ok(())) => {
+                // Confirmed gone: Drop must not signal an id that may be reused.
+                self.child_pgid = None;
+                Ok(())
+            }
+            Ok(Err(e)) => Err(anyhow!("the old agent could not be stopped: {e}")),
+            Err(_) => Err(anyhow!(
+                "the old agent could not be stopped: still running after {bound:?}"
+            )),
+        }
+    }
+
+    /// SIGTERM the process group, SIGKILL it after [`KILL_GRACE`], and wait
+    /// until the child is reaped and no process is left in its group.
+    #[cfg(unix)]
+    async fn terminate_and_wait(&mut self) -> Result<()> {
+        let Some(pgid) = self.child_pgid.filter(|pid| *pid > 0) else {
+            let _ = self._proc.start_kill();
+            self._proc.wait().await?;
+            return Ok(());
+        };
+        unsafe {
+            libc::kill(-pgid, libc::SIGTERM);
+        }
+        if tokio::time::timeout(KILL_GRACE, self.wait_group_exit(pgid))
+            .await
+            .is_err()
+        {
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+            self.wait_group_exit(pgid).await?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn wait_group_exit(&mut self, pgid: i32) -> Result<()> {
+        loop {
+            let reaped = self._proc.try_wait()?.is_some();
+            if reaped && !process_group_exists(pgid) {
+                return Ok(());
+            }
+            tokio::time::sleep(EXIT_POLL).await;
+        }
+    }
+
+    /// Run `taskkill /T /F` and wait for it, end the Job Object, and wait until
+    /// the child has exited and the job holds no process. Without a job,
+    /// taskkill must have succeeded, as nothing else can show that the
+    /// descendants are gone.
+    #[cfg(windows)]
+    async fn terminate_and_wait(&mut self) -> Result<()> {
+        // taskkill first, while the agent is still there to walk its tree from.
+        let taskkill = match self.child_pgid.filter(|pid| *pid > 0) {
+            Some(pid) => {
+                let mut cmd = tokio::process::Command::from(taskkill_command(pid));
+                cmd.kill_on_drop(true);
+                Some(cmd.status().await)
+            }
+            None => None,
+        };
+        // The job also reaches descendants whose parent has already exited.
+        if let Some(job) = &self._job {
+            job.terminate()?;
+        }
+        let _ = self._proc.start_kill();
+        self._proc.wait().await?;
+        match &self._job {
+            // The job's process count is the confirmation; taskkill reports
+            // failure when the job already ended the processes.
+            Some(job) => {
+                while job.active_processes()? > 0 {
+                    tokio::time::sleep(EXIT_POLL).await;
+                }
+            }
+            None => match taskkill {
+                Some(Ok(status)) if status.success() => {}
+                Some(Ok(status)) => return Err(anyhow!("taskkill /T /F exited with {status}")),
+                Some(Err(e)) => return Err(anyhow!("taskkill could not run: {e}")),
+                None => return Err(anyhow!("no process id to stop the agent tree by")),
+            },
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    async fn terminate_and_wait(&mut self) -> Result<()> {
+        let _ = self._proc.start_kill();
+        self._proc.wait().await?;
+        Ok(())
+    }
+
     /// Kill the entire process group: SIGTERM → SIGKILL.
     /// Uses std::thread (not tokio::spawn) so SIGKILL fires even during
     /// runtime shutdown or panic unwinding.
@@ -858,7 +1103,7 @@ impl AcpConnection {
             }
             // Stage 2: SIGKILL after brief grace (std::thread survives runtime shutdown)
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::thread::sleep(KILL_GRACE);
                 unsafe {
                     libc::kill(-pgid, libc::SIGKILL);
                 }
@@ -866,19 +1111,128 @@ impl AcpConnection {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let _ = std::process::Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pgid.to_string()])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            let _ = taskkill_command(pgid).spawn();
         }
         #[cfg(not(any(unix, windows)))]
         {
             let _ = pgid;
+        }
+    }
+}
+
+/// How long the agent gets to exit on SIGTERM before SIGKILL.
+#[cfg(unix)]
+const KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// Upper bound for stopping an agent and confirming that it exited.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// True while any process (zombies included) is left in process group `pgid`.
+#[cfg(unix)]
+fn process_group_exists(pgid: i32) -> bool {
+    // Signal 0 only checks that the target exists.
+    if unsafe { libc::kill(-pgid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// `taskkill /T /F /PID <pid>`: kills the process and its descendants.
+#[cfg(windows)]
+fn taskkill_command(pid: i32) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = std::process::Command::new("taskkill");
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// A Windows Job Object that holds the agent and every process it starts.
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ends them all when the handle is
+/// closed, including descendants whose parent has already exited.
+#[cfg(windows)]
+mod job_object {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+        TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    pub(super) struct JobObject(HANDLE);
+
+    // SAFETY: a job handle is a kernel handle that may be used from any thread.
+    unsafe impl Send for JobObject {}
+    unsafe impl Sync for JobObject {}
+
+    impl JobObject {
+        /// Create a kill-on-close job and assign `process` to it.
+        pub(super) fn assign(process: std::os::windows::io::RawHandle) -> std::io::Result<Self> {
+            // SAFETY: plain Win32 calls on handles owned here; `info` outlives
+            // the call that reads it.
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let job = JobObject(handle);
+                let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if AssignProcessToJobObject(job.0, process as HANDLE) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(job)
+            }
+        }
+
+        pub(super) fn terminate(&self) -> std::io::Result<()> {
+            // SAFETY: `self.0` is a live job handle.
+            if unsafe { TerminateJobObject(self.0, 1) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        /// Number of processes still running in the job.
+        pub(super) fn active_processes(&self) -> std::io::Result<u32> {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: `info` is a correctly sized, writable buffer.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(info.ActiveProcesses)
+        }
+    }
+
+    impl Drop for JobObject {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is owned and closed exactly once.
+            unsafe {
+                CloseHandle(self.0);
+            }
         }
     }
 }
@@ -1114,7 +1468,7 @@ mod reader_loop_tests {
         let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
         *notify_tx.lock().await = Some(sub_tx);
 
-        let writer = Arc::new(Mutex::new(agent_stdin_writer));
+        let writer = Arc::new(StdinWriter::new(agent_stdin_writer));
         let handle = tokio::spawn(run_reader_loop(
             agent_stdout_reader,
             writer,
@@ -1159,7 +1513,7 @@ mod reader_loop_tests {
         let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
         *notify_tx.lock().await = Some(sub_tx);
 
-        let writer = Arc::new(Mutex::new(agent_stdin_writer));
+        let writer = Arc::new(StdinWriter::new(agent_stdin_writer));
         let handle = tokio::spawn(run_reader_loop(
             agent_stdout_reader,
             writer,
@@ -1208,7 +1562,7 @@ mod reader_loop_tests {
         let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
         *notify_tx.lock().await = Some(sub_tx);
 
-        let writer = Arc::new(Mutex::new(agent_stdin_writer));
+        let writer = Arc::new(StdinWriter::new(agent_stdin_writer));
         let handle = tokio::spawn(run_reader_loop(
             agent_stdout_reader,
             writer,
@@ -1242,7 +1596,7 @@ mod reader_loop_tests {
     async fn blocked_stdin_write_is_bounded_by_request_timeout() {
         // A 1-byte pipe whose read half is never read fills up immediately.
         let (agent_stdin_writer, _agent_stdin_reader) = duplex(1);
-        let writer = Mutex::new(agent_stdin_writer);
+        let writer = StdinWriter::new(agent_stdin_writer);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let mut written = false;
 
@@ -1275,7 +1629,7 @@ mod reader_loop_tests {
     #[tokio::test]
     async fn unanswered_request_times_out_and_clears_pending() {
         let (agent_stdin_writer, _agent_stdin_reader) = duplex(8 * 1024);
-        let writer = Mutex::new(agent_stdin_writer);
+        let writer = StdinWriter::new(agent_stdin_writer);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let mut written = false;
 
@@ -1300,6 +1654,143 @@ mod reader_loop_tests {
             .to_string()
             .starts_with("timeout waiting for initialize response"));
         assert!(pending.lock().await.is_empty());
+        // The line went out whole, so the stream is still usable.
+        assert!(!writer.is_poisoned());
+    }
+
+    /// A timeout that cuts a write off part way leaves a partial line on the
+    /// pipe. The writer is poisoned, and the next request (e.g. the
+    /// set_config_option fallback) fails at once without writing anything.
+    #[tokio::test]
+    async fn cut_off_write_poisons_the_writer_and_later_requests_fail_fast() {
+        use tokio::io::AsyncReadExt;
+        // The 1-byte pipe takes the first byte; the rest of the line stalls.
+        let (agent_stdin_writer, mut agent_stdin_reader) = duplex(1);
+        let writer = StdinWriter::new(agent_stdin_writer);
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let err = send_request_bounded(
+            &writer,
+            &pending,
+            1,
+            "session/set_config_option",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/set_config_option\"}",
+            std::time::Duration::from_millis(100),
+            || {},
+        )
+        .await
+        .expect_err("stalled write should time out");
+        assert!(!err.downcast_ref::<RequestTimeout>().unwrap().written);
+        assert!(writer.is_poisoned());
+
+        let started = std::time::Instant::now();
+        let err = send_request_bounded(
+            &writer,
+            &pending,
+            2,
+            "session/prompt",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\"}",
+            std::time::Duration::from_secs(5),
+            || panic!("a poisoned writer must not write"),
+        )
+        .await
+        .expect_err("poisoned writer refuses the request");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(err.to_string().contains("unusable"));
+        assert!(pending.lock().await.is_empty());
+
+        // Only the first byte of the cut-off line ever reached the agent.
+        let mut buf = [0u8; 16];
+        let n = agent_stdin_reader.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"{");
+        let more = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            agent_stdin_reader.read(&mut buf),
+        )
+        .await;
+        assert!(more.is_err(), "nothing else may be written");
+    }
+
+    /// Every write has a deadline (prompt, cancel, steer go through the same
+    /// writer); a stalled or failed write poisons the writer, and later writes
+    /// fail at once.
+    #[tokio::test]
+    async fn stalled_or_failed_write_is_bounded_and_poisons_the_writer() {
+        let (agent_stdin_writer, _agent_stdin_reader) = duplex(1);
+        let writer =
+            StdinWriter::with_timeout(agent_stdin_writer, std::time::Duration::from_millis(100));
+        let prompt = "x".repeat(1 << 20);
+        let err = writer
+            .write_line(&prompt)
+            .await
+            .expect_err("stalled write should time out");
+        assert_eq!(err.to_string(), "timeout writing to agent stdin after 0s");
+        assert!(writer.is_poisoned());
+        let started = std::time::Instant::now();
+        assert!(writer
+            .write_line("{\"method\":\"session/cancel\"}")
+            .await
+            .is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
+        // A closed stdin fails the write and poisons the writer too.
+        let (agent_stdin_writer, agent_stdin_reader) = duplex(64);
+        drop(agent_stdin_reader);
+        let writer = StdinWriter::new(agent_stdin_writer);
+        assert!(writer.write_line("{}").await.is_err());
+        assert!(writer.is_poisoned());
+    }
+
+    /// A permission reply the agent does not read must not stall the receive
+    /// loop: the loop exits, and waiters are told the connection closed.
+    #[tokio::test]
+    async fn stalled_permission_reply_ends_the_reader_loop() {
+        let (mut agent_stdout_writer, agent_stdout_reader) = duplex(64 * 1024);
+        // The agent never reads its stdin.
+        let (agent_stdin_writer, _agent_stdin_reader) = duplex(1);
+        let writer = Arc::new(StdinWriter::with_timeout(
+            agent_stdin_writer,
+            std::time::Duration::from_millis(100),
+        ));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending
+            .lock()
+            .await
+            .insert(7, PendingResponse::forwarding(tx));
+        let notify_tx: Arc<Mutex<Option<mpsc::UnboundedSender<JsonRpcMessage>>>> =
+            Arc::new(Mutex::new(None));
+        let handle = tokio::spawn(run_reader_loop(
+            agent_stdout_reader,
+            writer.clone(),
+            pending.clone(),
+            notify_tx,
+        ));
+
+        let option_id = "o".repeat(16 * 1024);
+        let request = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/request_permission\",\"params\":{{\"options\":[{{\"kind\":\"allow_once\",\"optionId\":\"{option_id}\"}}]}}}}\n"
+        );
+        agent_stdout_writer
+            .write_all(request.as_bytes())
+            .await
+            .unwrap();
+        agent_stdout_writer
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n")
+            .await
+            .unwrap();
+        agent_stdout_writer.flush().await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("reader loop should exit")
+            .unwrap();
+        let resp = rx.await.expect("waiter is told");
+        assert_eq!(
+            resp.error.expect("disconnect error").message,
+            "connection closed"
+        );
+        assert!(writer.is_poisoned());
     }
 
     /// A request answered through the reader loop resolves normally.
@@ -1307,7 +1798,7 @@ mod reader_loop_tests {
     async fn answered_request_resolves_within_timeout() {
         let (mut agent_stdout_writer, agent_stdout_reader) = duplex(8 * 1024);
         let (agent_stdin_writer, agent_stdin_reader) = duplex(8 * 1024);
-        let writer = Arc::new(Mutex::new(agent_stdin_writer));
+        let writer = Arc::new(StdinWriter::new(agent_stdin_writer));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let notify_tx: Arc<Mutex<Option<mpsc::UnboundedSender<JsonRpcMessage>>>> =
             Arc::new(Mutex::new(None));

@@ -1,4 +1,6 @@
-use crate::acp::connection::{AcpConnection, PendingMap, PendingResponse, RequestTimeout};
+use crate::acp::connection::{
+    AcpConnection, PendingMap, PendingResponse, RequestTimeout, StdinWriter,
+};
 use crate::acp::protocol::ConfigOption;
 use crate::config::AgentConfig;
 use anyhow::{anyhow, Result};
@@ -11,7 +13,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 type CancelHandle = (
-    Arc<Mutex<tokio::process::ChildStdin>>,
+    Arc<StdinWriter<tokio::process::ChildStdin>>,
     String,
     Arc<AtomicU64>,
     PendingMap,
@@ -72,8 +74,9 @@ fn get_or_insert_gate(map: &mut HashMap<String, Arc<Mutex<()>>>, key: &str) -> A
 }
 
 /// Run one agent startup attempt (spawn + initialize) and, if it fails with a
-/// request timeout, run it once more. A failed attempt drops its connection,
-/// which kills the agent process tree. Errors other than a timeout are
+/// request timeout, run it once more. A failed attempt must stop its agent and
+/// confirm it exited before returning; if it cannot, it returns that error
+/// instead of the timeout, so no retry starts. Errors other than a timeout are
 /// returned as-is without a retry.
 async fn start_with_retry<T, F, Fut>(mut attempt: F) -> Result<T>
 where
@@ -179,7 +182,12 @@ impl SessionPool {
                 &self.config.inherit_env,
             )
             .await?;
-            conn.initialize(codex_message_phases).await?;
+            if let Err(e) = conn.initialize(codex_message_phases).await {
+                conn.stop()
+                    .await
+                    .map_err(|stop_err| anyhow!("{stop_err} (startup failed: {e})"))?;
+                return Err(e);
+            }
             Ok(conn)
         })
         .await
@@ -207,13 +215,16 @@ impl SessionPool {
         let had_existing = existing.is_some();
         let mut saved_session_id = saved_session_id;
         if let Some(conn) = existing.clone() {
-            let conn = conn.lock().await;
+            let mut conn = conn.lock().await;
             if conn.alive() {
                 return Ok(());
             }
             if saved_session_id.is_none() {
                 saved_session_id = conn.acp_session_id.clone();
             }
+            // A connection with an unusable stdin can still have a running
+            // agent; it must be gone before its replacement starts.
+            conn.stop().await?;
         }
 
         // Snapshot active handles so we can inspect them outside the state lock.
@@ -265,7 +276,9 @@ impl SessionPool {
                         warn!(thread_id, session_id = %sid, error = %e, "session/load failed, creating new session on a fresh agent process");
                         // The agent may still be replaying the stored session
                         // after the load timed out. Do not reuse that process
-                        // for the new session; dropping it kills the process.
+                        // for the new session; stop it and confirm it exited
+                        // before starting the fresh one.
+                        new_conn.stop().await?;
                         new_conn = self.spawn_initialized_connection().await?;
                     }
                 }
@@ -433,12 +446,7 @@ impl SessionPool {
             "params": {"sessionId": session_id}
         }))?;
         tracing::info!(session_id, "sending session/cancel");
-        use tokio::io::AsyncWriteExt;
-        let mut w = stdin.lock().await;
-        w.write_all(data.as_bytes()).await?;
-        w.write_all(b"\n").await?;
-        w.flush().await?;
-        Ok(())
+        stdin.write_line(&data).await
     }
 
     /// Forward a steer prompt to a session's agent without locking the connection.
@@ -480,34 +488,27 @@ impl SessionPool {
             "params": {"sessionId": session_id, "prompt": prompt_json},
         }))?;
         tracing::info!(session_id, request_id, method, "sending mid-turn steer");
-        use tokio::io::AsyncWriteExt;
         let (resp_tx, resp_rx) = oneshot::channel();
-        // Take the writer first and check the turn while holding it, so the turn
-        // cannot end between the check and the write while this waits for stdin.
-        let mut w = stdin.lock().await;
-        {
-            // The dispatcher keeps a turn "in flight" until its answer is posted,
-            // but the agent's turn ends when it answers the prompt. A steer sent
-            // after that has no turn to join: claude-agent-acp drops it and a
-            // codex-acp starts an unread turn of its own. Refuse it so the caller
-            // buffers the message for the next turn instead.
-            let mut map = pending.lock().await;
-            if !crate::acp::connection::agent_turn_open(&map) {
-                return Err(anyhow!("agent turn already ended for thread {thread_id}"));
-            }
-            map.insert(request_id, PendingResponse::silent(resp_tx));
-        }
-
-        let write_result: std::io::Result<()> = async {
-            w.write_all(data.as_bytes()).await?;
-            w.write_all(b"\n").await?;
-            w.flush().await
-        }
-        .await;
-        drop(w);
+        // Check the turn after taking the writer, so the turn cannot end
+        // between the check and the write while this waits for stdin.
+        let write_result = stdin
+            .write_line_if(&data, || async {
+                // The dispatcher keeps a turn "in flight" until its answer is posted,
+                // but the agent's turn ends when it answers the prompt. A steer sent
+                // after that has no turn to join: claude-agent-acp drops it and a
+                // codex-acp starts an unread turn of its own. Refuse it so the caller
+                // buffers the message for the next turn instead.
+                let mut map = pending.lock().await;
+                if !crate::acp::connection::agent_turn_open(&map) {
+                    return Err(anyhow!("agent turn already ended for thread {thread_id}"));
+                }
+                map.insert(request_id, PendingResponse::silent(resp_tx));
+                Ok(())
+            })
+            .await;
         if let Err(e) = write_result {
             pending.lock().await.remove(&request_id);
-            return Err(e.into());
+            return Err(e);
         }
 
         tokio::spawn(async move {
@@ -559,11 +560,9 @@ impl SessionPool {
                 "params": {"sessionId": session_id}
             }))?;
             tracing::info!(session_id, "reset: sending session/cancel");
-            use tokio::io::AsyncWriteExt;
-            let mut w = stdin.lock().await;
-            let _ = w.write_all(data.as_bytes()).await;
-            let _ = w.write_all(b"\n").await;
-            let _ = w.flush().await;
+            // Bounded, and fails at once on an unusable stdin, so a stuck
+            // agent cannot hold up the reset.
+            let _ = stdin.write_line(&data).await;
         }
 
         let mut state = self.state.write().await;
@@ -738,6 +737,17 @@ pub(crate) mod tests {
 n=$(( $(cat "$FAKE_DIR/spawns" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$FAKE_DIR/spawns"
 if [ -n "$FAKE_FAIL_FROM_SPAWN" ] && [ "$n" -ge "$FAKE_FAIL_FROM_SPAWN" ]; then exit 1; fi
+echo $$ > "$FAKE_DIR/pid-$n"
+if [ -n "$FAKE_IGNORE_TERM" ]; then
+  trap '' TERM
+  sleep 600 &
+  echo $! > "$FAKE_DIR/child-$n"
+fi
+for f in "pid-$((n - 1))" "child-$((n - 1))"; do
+  if [ -f "$FAKE_DIR/$f" ] && kill -0 "$(cat "$FAKE_DIR/$f")" 2>/dev/null; then
+    echo "$n started while $f ran" >> "$FAKE_DIR/overlap"
+  fi
+done
 sid=""
 replay=""
 while IFS= read -r line; do
@@ -758,7 +768,8 @@ while IFS= read -r line; do
       esac ;;
     session/new)
       sid="fresh-$n"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid" ;;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
+      if [ "$FAKE_STALL_AFTER_NEW" = "$n" ]; then sleep 600; fi ;;
     session/prompt)
       if [ "$FAKE_PROMPT_END" = "disconnect" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unfinished buffered output"}}}}\n' "$sid"
@@ -847,6 +858,17 @@ done
         }
         conn.prompt_done().await;
         (conn.acp_session_id.clone(), texts)
+    }
+
+    /// Whether the process whose pid the fake agent wrote to `name` is running.
+    #[cfg(unix)]
+    fn pid_alive(dir: &std::path::Path, name: &str) -> bool {
+        let pid: i32 = std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        unsafe { libc::kill(pid, 0) == 0 }
     }
 
     #[cfg(unix)]
@@ -1054,6 +1076,125 @@ done
         assert!(pool.get_or_create(THREAD).await.is_err());
         assert!(!pool.state.read().await.active.contains_key(THREAD));
         assert_eq!(agent_log(dir.path()), ["1 initialize", "1 session/load"]);
+    }
+
+    /// An agent that ignores SIGTERM, with a child that does too, must be
+    /// gone before the fresh agent for a rejected load starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejected_load_stops_old_agent_before_starting_fresh_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "reject"), ("FAKE_IGNORE_TERM", "yes")],
+        );
+
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("overlap")).ok(),
+            None,
+            "fresh agent started while the old one ran"
+        );
+        assert!(!pid_alive(dir.path(), "pid-1"));
+        assert!(!pid_alive(dir.path(), "child-1"));
+        assert_eq!(
+            agent_log(dir.path()),
+            [
+                "1 initialize",
+                "1 session/load",
+                "2 initialize",
+                "2 session/new"
+            ]
+        );
+
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        conn.lock().await.stop().await.unwrap();
+        assert!(!pid_alive(dir.path(), "child-2"));
+    }
+
+    /// When exit cannot be confirmed in time, stopping fails with an error
+    /// that is not a timeout, so `start_with_retry` does not start another.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_not_confirmed_gone_is_reported_as_not_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
+        );
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let mut conn = conn.lock().await;
+
+        // Shorter than the SIGTERM grace, and the agent ignores SIGTERM.
+        let err = conn
+            .stop_within(std::time::Duration::from_millis(300))
+            .await
+            .expect_err("the agent is still running");
+        assert!(err
+            .to_string()
+            .starts_with("the old agent could not be stopped"));
+        assert!(err.downcast_ref::<RequestTimeout>().is_none());
+        assert!(pid_alive(dir.path(), "pid-1"));
+
+        conn.stop().await.unwrap();
+        assert!(!pid_alive(dir.path(), "pid-1"));
+        assert!(!pid_alive(dir.path(), "child-1"));
+    }
+
+    /// The agent stops reading stdin after `session/new`. A large prompt write
+    /// is cut off by the write deadline and cleans up after itself; cancel,
+    /// steer and reset then return at once, and the next prompt runs on a
+    /// fresh agent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_prompt_write_does_not_block_cancel_reset_or_next_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(dir.path(), &[("FAKE_STALL_AFTER_NEW", "1")]);
+        pool.state.write().await.suspended.clear();
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let pending = {
+            let conn = conn.lock().await;
+            conn.cancel_handle()
+                .set_write_timeout(std::time::Duration::from_millis(300));
+            conn.pending_handle()
+        };
+
+        let prompt = vec![crate::acp::ContentBlock::Text {
+            text: "x".repeat(1 << 20),
+        }];
+        let err = conn
+            .lock()
+            .await
+            .session_prompt(prompt)
+            .await
+            .expect_err("the prompt write stalls");
+        assert!(err
+            .to_string()
+            .starts_with("timeout writing to agent stdin"));
+        assert!(pending.lock().await.is_empty());
+        assert!(!conn.lock().await.alive());
+
+        let quick = std::time::Duration::from_secs(2);
+        let steer = vec![crate::acp::ContentBlock::Text {
+            text: "more".into(),
+        }];
+        let cancel = tokio::time::timeout(quick, pool.cancel_session(THREAD)).await;
+        assert!(cancel.expect("cancel returns").is_err());
+        let steered = tokio::time::timeout(quick, pool.steer_session(THREAD, &steer)).await;
+        assert!(steered.expect("steer returns").is_err());
+        tokio::time::timeout(quick, pool.reset_session(THREAD))
+            .await
+            .expect("reset returns")
+            .unwrap();
+        drop(conn);
+
+        pool.get_or_create(THREAD).await.unwrap();
+        let (session_id, texts) = prompt_once(&pool).await;
+        assert_eq!(session_id.as_deref(), Some("fresh-2"));
+        assert_eq!(texts, vec!["answer from 2".to_string()]);
     }
 
     fn init_timeout() -> anyhow::Error {
