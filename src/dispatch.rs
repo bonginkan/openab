@@ -24,7 +24,6 @@ use crate::error_display::format_user_error;
 use crate::reactions::StatusReactionController;
 use crate::spool::{now_ms, PersistedMessage, QueueSpool};
 
-type InFlightSet = std::collections::HashSet<String>;
 type ActiveReactions = HashMap<String, Arc<StatusReactionController>>;
 
 // ---------------------------------------------------------------------------
@@ -70,19 +69,23 @@ pub struct BufferedMessage {
     pub reset_epoch: Option<u64>,
 }
 
+/// Per session key, how many live marks count it (see [`QueuedMark`]).
+type SessionCounts = HashMap<String, usize>;
 /// Per session key, the number of buffered messages not yet taken into a turn.
-type QueuedCounts = HashMap<String, usize>;
+type QueuedCounts = SessionCounts;
+/// Per session key, the number of batches taken and not yet answered.
+type InFlightCounts = SessionCounts;
 
 /// Counts one buffered message as waiting for a turn in its session for as
 /// long as it lives, so a message that is cancelled or dropped with its
 /// consumer stops counting too.
 pub struct QueuedMark {
-    counts: Arc<Mutex<QueuedCounts>>,
+    counts: Arc<Mutex<SessionCounts>>,
     session_key: String,
 }
 
 impl QueuedMark {
-    fn enter(counts: &Arc<Mutex<QueuedCounts>>, session_key: String) -> Self {
+    fn enter(counts: &Arc<Mutex<SessionCounts>>, session_key: String) -> Self {
         // SAFETY: no .await while this guard is held.
         *counts
             .lock()
@@ -162,6 +165,19 @@ impl ThreadHandle {
         self.tx.max_capacity() - self.tx.capacity()
     }
 }
+
+/// Outcome of [`Dispatcher::hand_over`].
+enum HandOver {
+    /// Sent to the consumer, or dropped as received before a reset.
+    Done,
+    /// The consumer has exited or was replaced; the message comes back with
+    /// that consumer's generation, for eviction.
+    ConsumerGone(Box<BufferedMessage>, u64),
+}
+
+/// See `Dispatcher::before_hand_over`.
+#[cfg(test)]
+type HandOverHook = Box<dyn FnOnce(&Dispatcher) + Send>;
 
 // ---------------------------------------------------------------------------
 // DispatchTarget — trait seam between Dispatcher and AdapterRouter
@@ -307,11 +323,12 @@ pub struct Dispatcher {
     /// forwarded immediately as a steer prompt (concurrent with the running turn)
     /// rather than buffered for the next turn. Default off — see `SteeringConfig`.
     immediate_steer: bool,
-    /// Session keys with a turn currently in flight (set by `consumer_loop` around
-    /// `dispatch_batch`). Keyed by *session* key (`<platform>:<thread_id>`), not the
-    /// dispatcher key, because the ACP session is shared per-thread across lanes.
-    /// Only consulted when `immediate_steer` is on.
-    in_flight: Arc<Mutex<InFlightSet>>,
+    /// Per session key, the batches consumers have taken and not yet answered
+    /// (counted by `consumer_loop` around `dispatch_batch`). Keyed by *session* key
+    /// (`<platform>:<thread_id>`), not the dispatcher key, because the ACP session
+    /// is shared per-thread across lanes: in per-lane mode a second batch waits
+    /// there for the running turn. Only consulted when `immediate_steer` is on.
+    in_flight: Arc<Mutex<InFlightCounts>>,
     /// Buffered messages per session key that no turn has taken yet. While a
     /// session has any, a new message is buffered behind them, not steered.
     queued: Arc<Mutex<QueuedCounts>>,
@@ -325,6 +342,10 @@ pub struct Dispatcher {
     /// consumer removes it on pickup, so a restart replays what was still queued.
     /// `None` disables persistence (default; Slack/Gateway lanes today).
     spool: Option<Arc<QueueSpool>>,
+    /// Runs once in `hand_over` between finding the consumer and handing the
+    /// message over.
+    #[cfg(test)]
+    before_hand_over: Mutex<Option<HandOverHook>>,
 }
 
 impl Dispatcher {
@@ -347,11 +368,13 @@ impl Dispatcher {
             grouping,
             idle_timeout,
             immediate_steer: false,
-            in_flight: Arc::new(Mutex::new(InFlightSet::new())),
+            in_flight: Arc::new(Mutex::new(InFlightCounts::new())),
             queued: Arc::new(Mutex::new(QueuedCounts::new())),
             reset_epochs: Mutex::new(HashMap::new()),
             active_reactions: Arc::new(Mutex::new(ActiveReactions::new())),
             spool: None,
+            #[cfg(test)]
+            before_hand_over: Mutex::new(None),
         }
     }
 
@@ -471,24 +494,22 @@ impl Dispatcher {
         let Some(msg) = self.unless_received_before_reset(&thread_channel, msg) else {
             return Ok(());
         };
-        let cap = self.max_buffered_messages;
-        let target = Arc::clone(&self.target);
-        let max_tokens = self.max_batch_tokens;
-        let idle_timeout = self.idle_timeout;
-
         // Immediate-steer fast path: if a turn is already in flight for this
         // thread's session, forward the message straight to the agent as a steer
         // prompt (concurrent with the running turn) instead of buffering it for
         // the next turn. A message that arrived earlier and still waits for a
         // turn goes first (I3), so while the session has one this message is
-        // buffered behind it. When the flag is off this branch is never taken
-        // and the I2 batching path below is unchanged.
+        // buffered behind it. That includes a batch another lane has taken and
+        // that waits for the shared session behind the running turn, so the turn
+        // is steered only while it is the session's one batch in flight. When the
+        // flag is off this branch is never taken and the I2 batching path below
+        // is unchanged.
         if self.immediate_steer {
             let session_key = Dispatcher::session_key(&thread_channel);
             let in_flight = {
                 // SAFETY: no .await while these guards are held.
                 !self.queued.lock().unwrap().contains_key(&session_key)
-                    && self.in_flight.lock().unwrap().contains(&session_key)
+                    && self.in_flight.lock().unwrap().get(&session_key) == Some(&1)
             };
             if in_flight {
                 let active_reactions = {
@@ -578,131 +599,152 @@ impl Dispatcher {
             Dispatcher::session_key(&thread_channel),
         ));
 
+        let failed_msg = match self
+            .hand_over(&thread_key, &thread_channel, &adapter, msg)
+            .await
+        {
+            HandOver::Done => return Ok(()),
+            HandOver::ConsumerGone(msg, generation) => {
+                // Consumer has exited between our check and the send — race-safe
+                // eviction under lock (§2.5), then transparent retry once.
+                // SAFETY: no .await while this guard is held.
+                let mut map = self.per_thread.lock().unwrap();
+                Self::try_evict_locked(&mut map, &thread_key, generation);
+                *msg
+            }
+        };
+
+        // Retry: spawn a fresh consumer and re-send. If this also fails,
+        // surface the error to the user.
+        let HandOver::ConsumerGone(failed_msg, retry_gen) = self
+            .hand_over(&thread_key, &thread_channel, &adapter, failed_msg)
+            .await
+        else {
+            return Ok(());
+        };
+        // Retry also failed — truly unexpected. Surface error.
+        {
+            // SAFETY: no .await while this guard is held.
+            let mut map = self.per_thread.lock().unwrap();
+            Self::try_evict_locked(&mut map, &thread_key, retry_gen);
+        }
+        // Delivery failed for good — drop its spool entry so a poison
+        // message does not replay on every restart.
+        if let (Some(spool), Some(id)) = (self.spool.as_ref(), failed_msg.spool_id) {
+            spool.remove(id);
+        }
+        let _ = adapter
+            .add_reaction(
+                &failed_msg.trigger_msg,
+                &self.target.reactions_config().emojis.error,
+            )
+            .await;
+        let _ = adapter
+            .send_message(
+                &thread_channel,
+                &format!(
+                    "⚠️ {}",
+                    format_user_error("dispatch consumer exited unexpectedly")
+                ),
+            )
+            .await;
+        Err(DispatchError::ConsumerDead)
+    }
+
+    /// The sender and generation of `thread_key`'s consumer, spawning one if
+    /// there is none or it has exited.
+    fn consumer_for(
+        &self,
+        thread_key: &str,
+        thread_channel: &ChannelRef,
+        adapter: &Arc<dyn ChatAdapter>,
+    ) -> (tokio::sync::mpsc::Sender<BufferedMessage>, u64) {
         // Pre-fetch a generation in case we end up inserting a fresh handle.
         // Wasted if the entry already exists; generations need only be monotonic.
         let next_g = self.next_generation.fetch_add(1, Ordering::Relaxed);
 
-        let (tx, my_generation) = {
-            // SAFETY: no .await while this guard is held — guard drops at end of block.
-            let mut map = self.per_thread.lock().unwrap();
+        // SAFETY: no .await while this guard is held — guard drops at end of function.
+        let mut map = self.per_thread.lock().unwrap();
 
-            // Proactive stale-entry cleanup: if the consumer has exited (idle
-            // timeout or unexpected), remove the entry so `or_insert_with`
-            // creates a fresh one. Prevents map leak from one-shot thread keys
-            // and avoids the first-message-after-idle being treated as an error.
-            if let Some(handle) = map.get(&thread_key) {
-                if handle.consumer.is_finished() {
-                    map.remove(&thread_key);
-                }
-            }
-
-            let entry = map.entry(thread_key.clone()).or_insert_with(|| {
-                let (tx, rx) = tokio::sync::mpsc::channel(cap);
-                let consumer = tokio::spawn(consumer_loop(
-                    thread_key.clone(),
-                    thread_channel.clone(),
-                    rx,
-                    Arc::clone(&target),
-                    Arc::clone(&adapter),
-                    cap,
-                    max_tokens,
-                    idle_timeout,
-                    Arc::clone(&self.in_flight),
-                    Arc::clone(&self.active_reactions),
-                    self.spool.clone(),
-                ));
-                ThreadHandle {
-                    tx,
-                    consumer,
-                    generation: next_g,
-                    channel_id: thread_channel.channel_id.clone(),
-                    adapter_kind: adapter.platform().to_string(),
-                }
-            });
-            (entry.tx.clone(), entry.generation)
-        };
-
-        if let Err(e) = tx.send(msg).await {
-            // Consumer has exited between our check and the send — race-safe
-            // eviction under lock (§2.5), then transparent retry once.
-            //
-            // Safe to re-acquire `per_thread` here: the first lock guard above
-            // was dropped before `tx.send().await`, so this acquisition cannot
-            // deadlock against the await point. The same property holds for the
-            // retry acquisition below.
-            {
-                // SAFETY: no .await while this guard is held.
-                let mut map = self.per_thread.lock().unwrap();
-                Self::try_evict_locked(&mut map, &thread_key, my_generation);
-            }
-            let Some(failed_msg) = self.unless_received_before_reset(&thread_channel, e.0) else {
-                return Ok(());
-            };
-
-            // Retry: spawn a fresh consumer and re-send. If this also fails,
-            // surface the error to the user.
-            let retry_g = self.next_generation.fetch_add(1, Ordering::Relaxed);
-            let (retry_tx, retry_gen) = {
-                // SAFETY: no .await while this guard is held — guard drops at end of block.
-                let mut map = self.per_thread.lock().unwrap();
-                let entry = map.entry(thread_key.clone()).or_insert_with(|| {
-                    let (tx, rx) = tokio::sync::mpsc::channel(cap);
-                    let consumer = tokio::spawn(consumer_loop(
-                        thread_key.clone(),
-                        thread_channel.clone(),
-                        rx,
-                        Arc::clone(&target),
-                        Arc::clone(&adapter),
-                        cap,
-                        max_tokens,
-                        idle_timeout,
-                        Arc::clone(&self.in_flight),
-                        Arc::clone(&self.active_reactions),
-                        self.spool.clone(),
-                    ));
-                    ThreadHandle {
-                        tx,
-                        consumer,
-                        generation: retry_g,
-                        channel_id: thread_channel.channel_id.clone(),
-                        adapter_kind: adapter.platform().to_string(),
-                    }
-                });
-                (entry.tx.clone(), entry.generation)
-            };
-
-            if let Err(e2) = retry_tx.send(failed_msg).await {
-                // Retry also failed — truly unexpected. Surface error.
-                {
-                    // SAFETY: no .await while this guard is held.
-                    let mut map = self.per_thread.lock().unwrap();
-                    Self::try_evict_locked(&mut map, &thread_key, retry_gen);
-                }
-                let failed_msg = e2.0;
-                // Delivery failed for good — drop its spool entry so a poison
-                // message does not replay on every restart.
-                if let (Some(spool), Some(id)) = (self.spool.as_ref(), failed_msg.spool_id) {
-                    spool.remove(id);
-                }
-                let _ = adapter
-                    .add_reaction(
-                        &failed_msg.trigger_msg,
-                        &self.target.reactions_config().emojis.error,
-                    )
-                    .await;
-                let _ = adapter
-                    .send_message(
-                        &thread_channel,
-                        &format!(
-                            "⚠️ {}",
-                            format_user_error("dispatch consumer exited unexpectedly")
-                        ),
-                    )
-                    .await;
-                return Err(DispatchError::ConsumerDead);
+        // Proactive stale-entry cleanup: if the consumer has exited (idle
+        // timeout or unexpected), remove the entry so `or_insert_with`
+        // creates a fresh one. Prevents map leak from one-shot thread keys
+        // and avoids the first-message-after-idle being treated as an error.
+        if let Some(handle) = map.get(thread_key) {
+            if handle.consumer.is_finished() {
+                map.remove(thread_key);
             }
         }
-        Ok(())
+
+        let entry = map.entry(thread_key.to_string()).or_insert_with(|| {
+            let cap = self.max_buffered_messages;
+            let (tx, rx) = tokio::sync::mpsc::channel(cap);
+            let consumer = tokio::spawn(consumer_loop(
+                thread_key.to_string(),
+                thread_channel.clone(),
+                rx,
+                Arc::clone(&self.target),
+                Arc::clone(adapter),
+                cap,
+                self.max_batch_tokens,
+                self.idle_timeout,
+                Arc::clone(&self.in_flight),
+                Arc::clone(&self.active_reactions),
+                self.spool.clone(),
+            ));
+            ThreadHandle {
+                tx,
+                consumer,
+                generation: next_g,
+                channel_id: thread_channel.channel_id.clone(),
+                adapter_kind: adapter.platform().to_string(),
+            }
+        });
+        (entry.tx.clone(), entry.generation)
+    }
+
+    /// Hands `msg` to `thread_key`'s consumer, spawning one if needed. Waits
+    /// for room (backpressure) outside the `per_thread` lock, then checks for a
+    /// reset and sends under it. A reset bumps the epoch and removes the
+    /// consumers under the same lock, so it comes either before the check,
+    /// which drops the message, or after the send, which cancels the message
+    /// with the rest of the consumer's buffer.
+    async fn hand_over(
+        &self,
+        thread_key: &str,
+        thread_channel: &ChannelRef,
+        adapter: &Arc<dyn ChatAdapter>,
+        msg: BufferedMessage,
+    ) -> HandOver {
+        let (tx, generation) = self.consumer_for(thread_key, thread_channel, adapter);
+        let Ok(permit) = tx.reserve().await else {
+            return HandOver::ConsumerGone(Box::new(msg), generation);
+        };
+        #[cfg(test)]
+        self.run_before_hand_over();
+        // SAFETY: no .await while this guard is held.
+        let map = self.per_thread.lock().unwrap();
+        let Some(msg) = self.unless_received_before_reset(thread_channel, msg) else {
+            return HandOver::Done;
+        };
+        if map
+            .get(thread_key)
+            .is_none_or(|handle| handle.generation != generation)
+        {
+            // Removed or replaced while this waited for room: its buffer is
+            // being dropped, so the message goes to the next consumer.
+            return HandOver::ConsumerGone(Box::new(msg), generation);
+        }
+        permit.send(msg);
+        HandOver::Done
+    }
+
+    #[cfg(test)]
+    fn run_before_hand_over(&self) {
+        let hook = self.before_hand_over.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
     }
 
     /// Drop all per-thread handles whose key belongs to `(platform, thread_id)`,
@@ -719,19 +761,17 @@ impl Dispatcher {
     pub fn cancel_buffered_thread(&self, platform: &str, thread_id: &str) -> usize {
         let prefix = format!("{platform}:{thread_id}");
         let lane_prefix = format!("{prefix}:");
-        // Messages received before this point and not yet buffered are dropped
-        // when they reach `submit`, so none reaches the session after the reset.
-        {
-            // SAFETY: no .await while this guard is held.
-            *self
-                .reset_epochs
-                .lock()
-                .unwrap()
-                .entry(prefix.clone())
-                .or_insert(0) += 1;
-        }
         // SAFETY: no .await while this guard is held — function is sync.
         let mut map = self.per_thread.lock().unwrap();
+        // Messages received before this point and not yet buffered are dropped
+        // when they reach a consumer, so none reaches the session after the
+        // reset. Bumped under `per_thread`, as `hand_over` checks it there.
+        *self
+            .reset_epochs
+            .lock()
+            .unwrap()
+            .entry(prefix.clone())
+            .or_insert(0) += 1;
         let keys: Vec<String> = map
             .keys()
             .filter(|k| k.as_str() == prefix || k.starts_with(&lane_prefix))
@@ -825,29 +865,20 @@ impl Dispatcher {
 // consumer_loop
 // ---------------------------------------------------------------------------
 
-/// RAII guard: marks a session in-flight on construction and clears it on drop,
-/// so the immediate-steer path in `submit` knows when a turn is running. Drop
-/// runs even if `dispatch_batch` panics, preventing a stuck in-flight flag.
+/// RAII guard: counts a batch as in flight for its session from the moment a
+/// consumer takes it until its turn is answered, so the immediate-steer path in
+/// `submit` knows when a turn is running, and whether another lane's batch is
+/// still waiting for the shared session. Drop runs even if `dispatch_batch`
+/// panics, preventing a stuck count.
 struct InFlightGuard {
-    set: Arc<Mutex<InFlightSet>>,
-    session_key: String,
+    _batch: QueuedMark,
 }
 
 impl InFlightGuard {
-    fn enter(set: &Arc<Mutex<InFlightSet>>, session_key: String) -> Self {
-        // SAFETY: no .await while this guard is held.
-        set.lock().unwrap().insert(session_key.clone());
+    fn enter(counts: &Arc<Mutex<InFlightCounts>>, session_key: String) -> Self {
         Self {
-            set: Arc::clone(set),
-            session_key,
+            _batch: QueuedMark::enter(counts, session_key),
         }
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        // SAFETY: no .await while this guard is held.
-        self.set.lock().unwrap().remove(&self.session_key);
     }
 }
 
@@ -951,7 +982,7 @@ async fn consumer_loop(
     max_batch: usize,
     max_tokens: usize,
     idle_timeout: Duration,
-    in_flight: Arc<Mutex<InFlightSet>>,
+    in_flight: Arc<Mutex<InFlightCounts>>,
     active_reactions: Arc<Mutex<ActiveReactions>>,
     spool: Option<Arc<QueueSpool>>,
 ) {
@@ -1980,7 +2011,7 @@ mod tests {
             max_batch,
             max_tokens,
             Duration::from_secs(60),
-            Arc::new(Mutex::new(InFlightSet::new())),
+            Arc::new(Mutex::new(InFlightCounts::new())),
             Arc::new(Mutex::new(ActiveReactions::new())),
             None,
         )
@@ -2106,7 +2137,7 @@ mod tests {
             10,
             100,
             Duration::from_secs(60),
-            Arc::new(Mutex::new(InFlightSet::new())),
+            Arc::new(Mutex::new(InFlightCounts::new())),
             Arc::new(Mutex::new(ActiveReactions::new())),
             Some(spool.clone()),
         )
@@ -2140,7 +2171,7 @@ mod tests {
             10,
             24_000,
             Duration::from_millis(50),
-            Arc::new(Mutex::new(InFlightSet::new())),
+            Arc::new(Mutex::new(InFlightCounts::new())),
             Arc::new(Mutex::new(ActiveReactions::new())),
             None,
         ));
@@ -2233,7 +2264,7 @@ mod tests {
 
         // Manufacture the in-flight state for the session key the channel maps to.
         let session_key = Dispatcher::session_key(&make_channel("T"));
-        d.in_flight.lock().unwrap().insert(session_key);
+        d.in_flight.lock().unwrap().insert(session_key, 1);
 
         d.submit(
             "mock:T".into(),
@@ -2265,7 +2296,7 @@ mod tests {
         // Even if a session were marked in-flight, the disabled flag means submit
         // never consults it and follows the buffered path (spawns a consumer).
         let session_key = Dispatcher::session_key(&make_channel("T"));
-        d.in_flight.lock().unwrap().insert(session_key);
+        d.in_flight.lock().unwrap().insert(session_key, 1);
 
         d.submit(
             "mock:T".into(),
@@ -2315,7 +2346,7 @@ mod tests {
         let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
 
         let session_key = Dispatcher::session_key(&make_channel("T"));
-        d.in_flight.lock().unwrap().insert(session_key);
+        d.in_flight.lock().unwrap().insert(session_key, 1);
 
         d.submit(
             "mock:T".into(),
@@ -2337,10 +2368,10 @@ mod tests {
     // end-to-end without a manually seeded flag.
     #[tokio::test]
     async fn in_flight_guard_clears_after_dispatch() {
-        let set: Arc<Mutex<InFlightSet>> = Arc::new(Mutex::new(InFlightSet::new()));
+        let set: Arc<Mutex<InFlightCounts>> = Arc::new(Mutex::new(InFlightCounts::new()));
         {
             let _g = InFlightGuard::enter(&set, "mock:T".into());
-            assert!(set.lock().unwrap().contains("mock:T"));
+            assert_eq!(set.lock().unwrap().get("mock:T"), Some(&1));
         }
         assert!(
             set.lock().unwrap().is_empty(),
@@ -2357,7 +2388,7 @@ mod tests {
         let d = steer_dispatcher(mock.clone(), true);
         let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
         let session_key = Dispatcher::session_key(&make_channel("T"));
-        d.in_flight.lock().unwrap().insert(session_key.clone());
+        d.in_flight.lock().unwrap().insert(session_key.clone(), 1);
         let waiting = QueuedMark::enter(&d.queued, session_key.clone());
 
         d.submit(
@@ -2374,7 +2405,7 @@ mod tests {
 
         drop(waiting);
         assert!(d.queued.lock().unwrap().is_empty());
-        d.in_flight.lock().unwrap().insert(session_key);
+        d.in_flight.lock().unwrap().insert(session_key, 1);
         d.submit(
             "mock:T".into(),
             make_channel("T"),
@@ -2422,7 +2453,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        d.in_flight.lock().unwrap().insert(session_key);
+        d.in_flight.lock().unwrap().insert(session_key, 1);
         d.submit(
             "mock:T".into(),
             make_channel("T"),
@@ -2451,7 +2482,7 @@ mod tests {
         d.in_flight
             .lock()
             .unwrap()
-            .insert(Dispatcher::session_key(&make_channel("T")));
+            .insert(Dispatcher::session_key(&make_channel("T")), 1);
         let mut steered = make_msg("before, steered", 10);
         steered.reset_epoch = before.reset_epoch;
         d.submit("mock:T".into(), make_channel("T"), adapter.clone(), steered)
@@ -2470,5 +2501,121 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(mock.calls().len(), 1, "only the message after the reset");
+    }
+
+    // A message whose consumer has gone is re-sent to a fresh one. A reset
+    // landing between finding that consumer and handing the message over drops
+    // the message instead of delivering it to the session after the reset.
+    #[tokio::test]
+    async fn a_reset_before_a_resend_drops_the_message() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let d = steer_dispatcher(mock.clone(), false);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        // A consumer that stopped receiving but has not finished, so the first
+        // send fails and the message is re-sent.
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(4);
+        drop(rx);
+        d.per_thread.lock().unwrap().insert(
+            "mock:T".into(),
+            ThreadHandle {
+                tx,
+                consumer: tokio::spawn(std::future::pending::<()>()),
+                generation: u64::MAX,
+                channel_id: "T".into(),
+                adapter_kind: "mock".into(),
+            },
+        );
+        *d.before_hand_over.lock().unwrap() = Some(Box::new(|d: &Dispatcher| {
+            d.cancel_buffered_thread("mock", "T");
+        }));
+        let mut old = make_msg("old", 10);
+        old.reset_epoch = Some(d.reset_epoch("mock", "T"));
+        d.submit("mock:T".into(), make_channel("T"), adapter.clone(), old)
+            .await
+            .unwrap();
+        let mut new = make_msg("new", 10);
+        new.reset_epoch = Some(d.reset_epoch("mock", "T"));
+        assert_eq!(new.reset_epoch, Some(1), "the reset did not run");
+        d.submit("mock:T".into(), make_channel("T"), adapter, new)
+            .await
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while mock.calls().is_empty() {
+            assert!(Instant::now() < deadline, "nothing was dispatched");
+            tokio::task::yield_now().await;
+        }
+        let blocks: Vec<usize> = mock.calls().iter().map(|c| c.block_count).collect();
+        assert_eq!(blocks, [2], "only the message after the reset");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review8_reset_between_check_and_registration() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Arc::new(QueueSpool::open_at(dir.path().join("queue.json")));
+        let d = Arc::new(steer_dispatcher(mock.clone(), false).with_spool(spool.clone()));
+        let mut old = make_msg("old", 10);
+        old.reset_epoch = Some(d.reset_epoch("mock", "T"));
+        let send = {
+            let hold = d.queued.lock().unwrap();
+            let sender = d.clone();
+            let send = tokio::spawn(async move {
+                sender
+                    .submit(
+                        "mock:T".into(),
+                        make_channel("T"),
+                        Arc::new(MockChatAdapter),
+                        old,
+                    )
+                    .await
+                    .unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while spool.len() == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            d.cancel_buffered_thread("mock", "T");
+            assert_eq!(spool.len(), 0);
+            drop(hold);
+            send
+        };
+        send.await.unwrap();
+        let mut new = make_msg("new", 10);
+        new.reset_epoch = Some(d.reset_epoch("mock", "T"));
+        d.submit(
+            "mock:T".into(),
+            make_channel("T"),
+            Arc::new(MockChatAdapter),
+            new,
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let blocks: usize = mock.calls().iter().map(|x| x.block_count).sum();
+        println!("EPOCH dispatched_blocks={blocks} expected=2");
+        assert_eq!(blocks, 2);
+    }
+
+    #[tokio::test]
+    async fn review8_token_cap_count() {
+        let counts = Arc::new(Mutex::new(QueuedCounts::new()));
+        let key = "mock:T".to_owned();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(3);
+        for i in 1..=3 {
+            let mut msg = make_msg(&i.to_string(), 80);
+            msg.queued = Some(QueuedMark::enter(&counts, key.clone()));
+            tx.send(msg).await.unwrap();
+        }
+        drop(tx);
+        let (a, p) = drain_batch(rx.recv().await.unwrap(), &mut rx, &None, 10, 100);
+        assert_eq!(a.len(), 1);
+        assert_eq!(counts.lock().unwrap()[&key], 2);
+        let (b, p) = drain_batch(p.unwrap(), &mut rx, &None, 10, 100);
+        assert_eq!(b.len(), 1);
+        assert_eq!(counts.lock().unwrap()[&key], 1);
+        drop(p);
+        assert!(counts.lock().unwrap().is_empty());
     }
 }

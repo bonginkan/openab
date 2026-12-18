@@ -873,10 +873,8 @@ pub async fn run_gateway_adapter(
                                     let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
                                     let mut turn = arrival_order.next(format!("{}:{}", event.platform, thread_id_str));
                                     // Taken on receipt, so a `/reset` received after this message
-                                    // drops it; a message that gets a thread of its own cannot
-                                    // predate a reset of that thread.
-                                    let reset_epoch = (event.channel.channel_type != "supergroup" || event.channel.thread_id.is_some())
-                                        .then(|| dispatcher.reset_epoch(&event.platform, thread_id_str));
+                                    // drops it.
+                                    let mut reset_epoch = Some(dispatcher.reset_epoch(&event.platform, thread_id_str));
                                     tasks.spawn(async move {
                                         turn.wait_for_previous().await;
                                         // If supergroup with no thread_id, create a forum topic
@@ -894,6 +892,12 @@ pub async fn run_gateway_adapter(
                                         } else {
                                             channel.clone()
                                         };
+                                        // A topic created for this message cannot predate a reset of
+                                        // it. Without one (the creation failed or timed out) the
+                                        // message stays in the channel, under the channel's epoch.
+                                        if thread_channel.thread_id.is_some() && channel.thread_id.is_none() {
+                                            reset_epoch = None;
+                                        }
 
                                         let thread_id = thread_channel
                                             .thread_id
@@ -983,6 +987,23 @@ mod tests {
         immediate_steer: bool,
         max_buffered_messages: usize,
     ) -> (ServerWs, tokio::sync::watch::Sender<bool>) {
+        connect_grouped(
+            pool,
+            dir,
+            immediate_steer,
+            max_buffered_messages,
+            crate::dispatch::BatchGrouping::Thread,
+        )
+        .await
+    }
+
+    async fn connect_grouped(
+        pool: Arc<crate::acp::SessionPool>,
+        dir: &std::path::Path,
+        immediate_steer: bool,
+        max_buffered_messages: usize,
+        grouping: crate::dispatch::BatchGrouping,
+    ) -> (ServerWs, tokio::sync::watch::Sender<bool>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let router = Arc::new(AdapterRouter::new(
             pool,
@@ -998,7 +1019,7 @@ mod tests {
                 router.clone(),
                 max_buffered_messages,
                 100_000,
-                crate::dispatch::BatchGrouping::Thread,
+                grouping,
                 Duration::from_secs(60),
             )
             .with_immediate_steer(immediate_steer),
@@ -1422,5 +1443,161 @@ mod tests {
         assert_eq!(new_session, ["message C"], "{prompts}");
         shutdown.send(true).unwrap();
         stop_active(&pool).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review8_reset_during_topic_fallback() {
+        reset_during_topic_fallback(true).await;
+    }
+
+    // As above, with the old message's topic creation timing out instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reset_during_a_topic_creation_that_times_out() {
+        reset_during_topic_fallback(false).await;
+    }
+
+    /// A message in a supergroup's channel waits for its topic while the
+    /// channel is reset. The creation fails (`old_fails`) or times out, so the
+    /// message falls back to the channel; the session after the reset gets
+    /// only the message sent after it.
+    async fn reset_during_topic_fallback(old_fails: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]));
+        pool.get_or_create("telegram:chat").await.unwrap();
+        let (mut ws, shutdown) = connect(pool.clone(), dir.path(), true, 1).await;
+        send_event(&mut ws, "1", "supergroup", None, "oldItem").await;
+        let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let first: serde_json::Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+        assert_eq!(first["command"], "create_topic");
+        send_event(&mut ws, "2", "supergroup", None, "/reset").await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            read_until(&mut ws, "unused", |f| {
+                f["content"]["text"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("🔄 Session reset"))
+            }),
+        )
+        .await
+        .expect("reset did not finish");
+        let fail = |id: serde_json::Value| {
+            Message::Text(serde_json::json!({"schema":"openab.gateway.response.v1","request_id":id,"success":false,"error":"rejected"}).to_string())
+        };
+        if old_fails {
+            ws.send(fail(first["request_id"].clone())).await.unwrap();
+        }
+        send_event(&mut ws, "3", "supergroup", None, "newItem").await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let f: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if f["command"] == "create_topic" {
+                    ws.send(fail(f["request_id"].clone())).await.unwrap();
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("new topic");
+        let prompts = tokio::time::timeout(Duration::from_secs(7), async {
+            loop {
+                let s = std::fs::read_to_string(dir.path().join("prompts")).unwrap_or_default();
+                if s.contains("newItem") {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("new prompt");
+        let observed: Vec<_> = prompts
+            .lines()
+            .filter(|ln| ln.starts_with("2 "))
+            .flat_map(|ln| {
+                ["oldItem", "newItem"]
+                    .into_iter()
+                    .filter(move |v| ln.contains(v))
+            })
+            .collect();
+        shutdown.send(true).unwrap();
+        stop_active(&pool).await;
+        println!("FALLBACK agent2={observed:?}");
+        assert_eq!(observed, ["newItem"]);
+    }
+
+    async fn review8_sender_order(lanes: bool, steer: bool) {
+        use crate::dispatch::BatchGrouping;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[
+                ("FAKE_LOAD", "ok"),
+                ("FAKE_SLOW_INIT", "2"),
+                ("FAKE_PROMPT_SLEEP", "1"),
+            ],
+        ));
+        pool.get_or_create("telegram:A").await.unwrap();
+        let (mut ws, shutdown) = connect_grouped(
+            pool.clone(),
+            dir.path(),
+            steer,
+            10,
+            if lanes {
+                BatchGrouping::Lane
+            } else {
+                BatchGrouping::Thread
+            },
+        )
+        .await;
+        send_event(&mut ws, "1", "supergroup", Some("A"), "/reset").await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_until(&mut ws, "unused", |f| reply_in(f, "A", "🔄 Session reset")),
+        )
+        .await
+        .expect("reset");
+        let from_second = |id: &str, body: &str| {
+            let frame = event_frame(id, "supergroup", Some("A"), body);
+            let mut v: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            v["sender"]["id"] = serde_json::json!("senderB");
+            Message::Text(v.to_string())
+        };
+        send_event(&mut ws, "2", "supergroup", Some("A"), "oneMsg").await;
+        wait_for_log(dir.path(), "2 initialize").await;
+        ws.send(from_second("3", "twoMsg")).await.unwrap();
+        wait_for_log(dir.path(), "2 session/prompt").await;
+        ws.send(from_second("4", "threeMsg")).await.unwrap();
+        let prompts = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let s = std::fs::read_to_string(dir.path().join("prompts")).unwrap_or_default();
+                if s.contains("twoMsg") && s.contains("threeMsg") {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("three prompts");
+        let mut order: Vec<_> = ["oneMsg", "twoMsg", "threeMsg"].into_iter().collect();
+        order.sort_by_key(|key| prompts.find(key).unwrap());
+        shutdown.send(true).unwrap();
+        stop_active(&pool).await;
+        println!("LANES={lanes} steer={steer} order={order:?}");
+        assert_eq!(order, ["oneMsg", "twoMsg", "threeMsg"]);
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn review8_lane() {
+        review8_sender_order(true, true).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn review8_lane_off() {
+        review8_sender_order(true, false).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn review8_thread() {
+        review8_sender_order(false, true).await;
     }
 }
