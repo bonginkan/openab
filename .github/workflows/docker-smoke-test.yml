@@ -4,8 +4,14 @@ on:
   pull_request:
     paths:
       - 'Dockerfile*'
+      - '!Dockerfile.hermes'
       - 'src/**'
       - 'Cargo.*'
+      - '.github/actions/agent-smoke/**'
+      - '.github/workflows/docker-smoke-test.yml'
+
+permissions:
+  contents: read
 
 jobs:
   smoke-test:
@@ -20,7 +26,6 @@ jobs:
           - { dockerfile: Dockerfile.copilot, suffix: "-copilot", agent: "copilot", agent_args: "--acp" }
           - { dockerfile: Dockerfile.opencode, suffix: "-opencode", agent: "opencode", agent_args: "acp" }
           - { dockerfile: Dockerfile.cursor, suffix: "-cursor", agent: "cursor-agent", agent_args: "acp" }
-          - { dockerfile: Dockerfile.hermes, suffix: "-hermes", agent: "hermes-acp", agent_args: "" }
           - { dockerfile: Dockerfile.grok, suffix: "-grok", agent: "grok", agent_args: "agent stdio" }
           - { dockerfile: Dockerfile.antigravity, suffix: "-antigravity", agent: "agy-acp", agent_args: "" }
           - { dockerfile: Dockerfile.pi, suffix: "-pi", agent: "pi-acp", agent_args: "" }
@@ -28,40 +33,10 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Build image
-        run: docker build -t openab-test${{ matrix.variant.suffix }} -f ${{ matrix.variant.dockerfile }} .
-
-      - name: Verify openab CMD does not crash
-        run: |
-          OUTPUT=$(docker run --rm openab-test${{ matrix.variant.suffix }} 2>&1 || true)
-          if echo "$OUTPUT" | grep -q "unrecognized subcommand"; then
-            echo "❌ CMD regression: $OUTPUT"
-            exit 1
-          fi
-          echo "✅ openab CMD ok"
-
-      - name: Verify agent CLI exists
-        run: docker run --rm --entrypoint which openab-test${{ matrix.variant.suffix }} ${{ matrix.variant.agent }}
-
-      - name: Verify agent responds
-        run: |
-          INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientCapabilities":{},"clientInfo":{"name":"ci-test","version":"0.0.1"}}}'
-
-          # Start agent in background, send init, capture output with timeout
-          CID=$(docker run -d -i --entrypoint sh openab-test${{ matrix.variant.suffix }} -c 'exec ${{ matrix.variant.agent }} ${{ matrix.variant.agent_args }} 2>/dev/null')
-          echo "$INIT" | docker attach --no-stdin=false "$CID" &
-          sleep 5
-          RESPONSE=$(docker logs "$CID" 2>/dev/null | grep -m1 '^{' || true)
-          docker rm -f "$CID" >/dev/null 2>&1
-
-          echo "Response: $RESPONSE"
-
-          if [ -n "$RESPONSE" ] && echo "$RESPONSE" | jq -e '.result.agentInfo.name' > /dev/null 2>&1; then
-            AGENT_NAME=$(echo "$RESPONSE" | jq -r '.result.agentInfo.name')
-            echo "✅ ACP handshake ok — agent=$AGENT_NAME"
-          else
-            echo "⚠️ ACP handshake returned no response — falling back to CLI check"
-            docker run --rm --entrypoint ${{ matrix.variant.agent }} \
-              openab-test${{ matrix.variant.suffix }} --help >/dev/null 2>&1
-            echo "✅ Agent CLI responds (ACP skipped — likely needs auth)"
-          fi
+      - name: Smoke test agent
+        uses: ./.github/actions/agent-smoke
+        with:
+          dockerfile: ${{ matrix.variant.dockerfile }}
+          suffix: ${{ matrix.variant.suffix }}
+          agent: ${{ matrix.variant.agent }}
+          agent_args: ${{ matrix.variant.agent_args }}

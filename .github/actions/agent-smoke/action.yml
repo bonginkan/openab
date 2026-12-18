@@ -1,0 +1,71 @@
+name: Agent smoke test
+description: Build an agent image and check the command, CLI and startup response.
+inputs:
+  dockerfile:
+    description: Dockerfile to build.
+    required: true
+  suffix:
+    description: Suffix for the local test image tag.
+    default: ""
+  agent:
+    description: Agent executable in the image.
+    required: true
+  agent_args:
+    description: Space-separated fixed arguments for agent startup.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Build image
+      shell: bash
+      env:
+        IMAGE: openab-test${{ inputs.suffix }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+      run: docker build -t "$IMAGE" -f "$DOCKERFILE" .
+
+    - name: Verify openab CMD does not crash
+      shell: bash
+      env:
+        IMAGE: openab-test${{ inputs.suffix }}
+      run: |
+        OUTPUT=$(docker run --rm "$IMAGE" 2>&1 || true)
+        if grep -q "unrecognized subcommand" <<< "$OUTPUT"; then
+          echo "❌ CMD regression: $OUTPUT"
+          exit 1
+        fi
+        echo "✅ openab CMD ok"
+
+    - name: Verify agent CLI exists
+      shell: bash
+      env:
+        IMAGE: openab-test${{ inputs.suffix }}
+        AGENT: ${{ inputs.agent }}
+      run: docker run --rm --entrypoint which "$IMAGE" "$AGENT"
+
+    - name: Verify agent responds
+      shell: bash
+      env:
+        IMAGE: openab-test${{ inputs.suffix }}
+        AGENT: ${{ inputs.agent }}
+        AGENT_ARGS: ${{ inputs.agent_args }}
+      run: |
+        INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientCapabilities":{},"clientInfo":{"name":"ci-test","version":"0.0.1"}}}'
+        read -r -a ARGS <<< "$AGENT_ARGS"
+
+        # Start agent in background, send init, capture output with timeout
+        CID=$(docker run -d -i --entrypoint sh "$IMAGE" -c 'exec "$@" 2>/dev/null' sh "$AGENT" "${ARGS[@]}")
+        trap 'docker rm -f "$CID" >/dev/null 2>&1' EXIT
+        echo "$INIT" | docker attach --no-stdin=false "$CID" &
+        sleep 5
+        RESPONSE=$(docker logs "$CID" 2>/dev/null | grep -m1 '^{' || true)
+
+        echo "Response: $RESPONSE"
+
+        if [ -n "$RESPONSE" ] && echo "$RESPONSE" | jq -e '.result.agentInfo.name' > /dev/null 2>&1; then
+          AGENT_NAME=$(echo "$RESPONSE" | jq -r '.result.agentInfo.name')
+          echo "✅ ACP handshake ok — agent=$AGENT_NAME"
+        else
+          echo "⚠️ ACP handshake returned no response — falling back to CLI check"
+          docker run --rm --entrypoint "$AGENT" "$IMAGE" --help >/dev/null 2>&1
+          echo "✅ Agent CLI responds (ACP skipped — likely needs auth)"
+        fi
