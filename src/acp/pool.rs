@@ -45,9 +45,137 @@ struct PoolState {
 
 pub struct SessionPool {
     state: RwLock<PoolState>,
+    /// Connections taken out of the pool whose agent is not yet confirmed
+    /// gone. A plain mutex, so a drop guard can add to it.
+    retired: RetiredMap,
     config: AgentConfig,
     max_sessions: usize,
     mapping_path: PathBuf,
+}
+
+/// Thread key → connections removed from the pool (reset, idle cleanup,
+/// eviction, a failed or abandoned start) whose agent's exit is not yet
+/// confirmed. A start for the thread waits until they are all confirmed gone.
+type RetiredMap = Arc<std::sync::Mutex<HashMap<String, Vec<Arc<Mutex<AcpConnection>>>>>>;
+
+fn lock_retired(
+    retired: &RetiredMap,
+) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Arc<Mutex<AcpConnection>>>>> {
+    retired
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Take `conn` out of service for `thread_id`. Its agent is stopped in the
+/// background from now on, and the next start for the thread waits until the
+/// stop is confirmed (see [`stop_retired`]).
+fn retire(retired: &RetiredMap, thread_id: &str, conn: Arc<Mutex<AcpConnection>>) {
+    lock_retired(retired)
+        .entry(thread_id.to_string())
+        .or_default()
+        .push(Arc::clone(&conn));
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let retired = Arc::clone(retired);
+    let thread_id = thread_id.to_string();
+    runtime.spawn(async move {
+        if let Err(e) = stop_retired_conn(&retired, &thread_id, &conn).await {
+            warn!(thread_id, error = %e, "retired agent not confirmed stopped; the next start for this thread retries");
+        }
+    });
+}
+
+/// Stop one retired agent and, once its exit is confirmed, forget it.
+async fn stop_retired_conn(
+    retired: &RetiredMap,
+    thread_id: &str,
+    conn: &Arc<Mutex<AcpConnection>>,
+) -> Result<()> {
+    conn.lock().await.stop().await?;
+    let mut map = lock_retired(retired);
+    if let Some(conns) = map.get_mut(thread_id) {
+        conns.retain(|c| !Arc::ptr_eq(c, conn));
+        if conns.is_empty() {
+            map.remove(thread_id);
+        }
+    }
+    Ok(())
+}
+
+/// Wait until every agent retired for `thread_id` is confirmed gone. An error
+/// means one may still be running, and no agent may be started for the thread.
+async fn stop_retired(retired: &RetiredMap, thread_id: &str) -> Result<()> {
+    let conns = lock_retired(retired)
+        .get(thread_id)
+        .cloned()
+        .unwrap_or_default();
+    for conn in conns {
+        stop_retired_conn(retired, thread_id, &conn).await?;
+    }
+    Ok(())
+}
+
+/// An agent started for `thread_id` that is not in the pool yet. Dropped
+/// before it is placed (an error return, or the starting task was aborted),
+/// it is retired, so the next start for the thread waits for its exit.
+struct Unplaced<'a> {
+    retired: &'a RetiredMap,
+    thread_id: &'a str,
+    conn: Option<AcpConnection>,
+}
+
+impl<'a> Unplaced<'a> {
+    fn new(retired: &'a RetiredMap, thread_id: &'a str, conn: AcpConnection) -> Self {
+        Self {
+            retired,
+            thread_id,
+            conn: Some(conn),
+        }
+    }
+
+    /// Hand the connection over to the pool.
+    fn place(mut self) -> AcpConnection {
+        self.conn
+            .take()
+            .expect("an unplaced connection holds its agent")
+    }
+
+    /// Stop the agent and confirm that it exited. If that fails, it stays
+    /// retired for its thread.
+    async fn stop(mut self) -> Result<()> {
+        if let Some(conn) = self.conn.as_mut() {
+            conn.stop().await?;
+        }
+        self.conn = None;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for Unplaced<'_> {
+    type Target = AcpConnection;
+
+    fn deref(&self) -> &AcpConnection {
+        self.conn
+            .as_ref()
+            .expect("an unplaced connection holds its agent")
+    }
+}
+
+impl std::ops::DerefMut for Unplaced<'_> {
+    fn deref_mut(&mut self) -> &mut AcpConnection {
+        self.conn
+            .as_mut()
+            .expect("an unplaced connection holds its agent")
+    }
+}
+
+impl Drop for Unplaced<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            retire(self.retired, self.thread_id, Arc::new(Mutex::new(conn)));
+        }
+    }
 }
 
 type EvictionCandidate = (String, Arc<Mutex<AcpConnection>>, Instant, Option<String>);
@@ -129,6 +257,7 @@ impl SessionPool {
                 suspended,
                 creating: HashMap::new(),
             }),
+            retired: RetiredMap::default(),
             config,
             max_sessions,
             mapping_path,
@@ -170,11 +299,15 @@ impl SessionPool {
         state.persisted.keys().cloned().collect()
     }
 
-    /// Spawn an agent and run `initialize`, retrying once on a timeout.
-    async fn spawn_initialized_connection(&self) -> Result<AcpConnection> {
+    /// Spawn an agent for `thread_id` and run `initialize`, retrying once on
+    /// a timeout.
+    async fn spawn_initialized_connection<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> Result<Unplaced<'a>> {
         let codex_message_phases = self.codex_message_phases();
         start_with_retry(|| async {
-            let mut conn = AcpConnection::spawn(
+            let conn = AcpConnection::spawn(
                 &self.config.command,
                 &self.config.args,
                 &self.config.working_dir,
@@ -182,6 +315,7 @@ impl SessionPool {
                 &self.config.inherit_env,
             )
             .await?;
+            let mut conn = Unplaced::new(&self.retired, thread_id, conn);
             if let Err(e) = conn.initialize(codex_message_phases).await {
                 conn.stop()
                     .await
@@ -203,6 +337,10 @@ impl SessionPool {
             get_or_insert_gate(&mut state.creating, thread_id)
         };
         let _create_guard = create_gate.lock().await;
+
+        // An agent removed from this thread must be gone before another
+        // starts for it.
+        stop_retired(&self.retired, thread_id).await?;
 
         let (existing, saved_session_id) = {
             let state = self.state.read().await;
@@ -262,7 +400,7 @@ impl SessionPool {
 
         // Build the replacement connection outside the state lock so one stuck
         // initialization does not block all unrelated sessions.
-        let mut new_conn = self.spawn_initialized_connection().await?;
+        let mut new_conn = self.spawn_initialized_connection(thread_id).await?;
 
         let mut resumed = false;
         if let Some(ref sid) = saved_session_id {
@@ -279,7 +417,7 @@ impl SessionPool {
                         // for the new session; stop it and confirm it exited
                         // before starting the fresh one.
                         new_conn.stop().await?;
-                        new_conn = self.spawn_initialized_connection().await?;
+                        new_conn = self.spawn_initialized_connection(thread_id).await?;
                     }
                 }
             }
@@ -301,8 +439,8 @@ impl SessionPool {
         let pending_handle = new_conn.pending_handle();
         let cancel_session_id = new_conn.acp_session_id.clone().unwrap_or_default();
         let supports_steering = new_conn.supports_steering;
-        let new_conn = Arc::new(Mutex::new(new_conn));
 
+        // Until `new_conn` is placed, an early return retires its agent.
         let mut state = self.state.write().await;
 
         // Another task may have created a healthy connection while we were
@@ -316,13 +454,18 @@ impl SessionPool {
             }
             warn!(thread_id, "stale connection, rebuilding");
             drop(existing);
-            state.active.remove(thread_id);
+            if let Some(stale) = state.active.remove(thread_id) {
+                retire(&self.retired, thread_id, stale);
+            }
             state.cancel_handles.remove(thread_id);
         }
 
         if state.active.len() >= self.max_sessions {
             if let Some((key, expected_conn, _, sid)) = eviction_candidate {
-                if remove_if_same_handle(&mut state.active, &key, &expected_conn).is_some() {
+                if let Some(evicted) =
+                    remove_if_same_handle(&mut state.active, &key, &expected_conn)
+                {
+                    retire(&self.retired, &key, evicted);
                     state.cancel_handles.remove(&key);
                     info!(evicted = %key, "pool full, suspending oldest idle session");
                     if let Some(sid) = sid {
@@ -355,7 +498,10 @@ impl SessionPool {
                 .insert(thread_id.to_string(), cancel_session_id.clone());
         }
         state.suspended.remove(thread_id);
-        state.active.insert(thread_id.to_string(), new_conn);
+        state.active.insert(
+            thread_id.to_string(),
+            Arc::new(Mutex::new(new_conn.place())),
+        );
         if !cancel_session_id.is_empty() {
             state.cancel_handles.insert(
                 thread_id.to_string(),
@@ -543,9 +689,10 @@ impl SessionPool {
     }
 
     /// Reset a session: cancel any in-flight operation, remove the active connection,
-    /// and clear all suspended state. The ACP process will be killed once the last
-    /// Arc reference is dropped (after streaming finishes). The next message will
-    /// trigger a fresh `get_or_create` with a new ACP session.
+    /// and clear all suspended state. The removed agent is retired: it is
+    /// stopped once any turn still holding it ends, and the next message's
+    /// `get_or_create`, which starts a new ACP session, waits until its exit
+    /// is confirmed.
     pub async fn reset_session(&self, thread_id: &str) -> Result<()> {
         // Send session/cancel via the lock-free stdin handle first.
         // This stops in-flight streaming even while with_connection() holds the
@@ -566,7 +713,11 @@ impl SessionPool {
         }
 
         let mut state = self.state.write().await;
-        let had_active = state.active.remove(thread_id).is_some();
+        let removed = state.active.remove(thread_id);
+        let had_active = removed.is_some();
+        if let Some(old) = removed {
+            retire(&self.retired, thread_id, old);
+        }
         state.cancel_handles.remove(thread_id);
         state.suspended.remove(thread_id);
         state.persisted.remove(thread_id);
@@ -611,7 +762,8 @@ impl SessionPool {
 
         let mut state = self.state.write().await;
         for (key, expected_conn, sid) in stale {
-            if remove_if_same_handle(&mut state.active, &key, &expected_conn).is_some() {
+            if let Some(idle) = remove_if_same_handle(&mut state.active, &key, &expected_conn) {
+                retire(&self.retired, &key, idle);
                 info!(thread_id = %key, "cleaning up idle session");
                 state.cancel_handles.remove(&key);
                 if let Some(sid) = sid {
@@ -743,10 +895,14 @@ if [ -n "$FAKE_IGNORE_TERM" ]; then
   sleep 600 &
   echo $! > "$FAKE_DIR/child-$n"
 fi
-for f in "pid-$((n - 1))" "child-$((n - 1))"; do
-  if [ -f "$FAKE_DIR/$f" ] && kill -0 "$(cat "$FAKE_DIR/$f")" 2>/dev/null; then
-    echo "$n started while $f ran" >> "$FAKE_DIR/overlap"
-  fi
+k=1
+while [ "$k" -lt "$n" ]; do
+  for f in "pid-$k" "child-$k"; do
+    if [ -f "$FAKE_DIR/$f" ] && kill -0 "$(cat "$FAKE_DIR/$f")" 2>/dev/null; then
+      echo "$n started while $f ran" >> "$FAKE_DIR/overlap"
+    fi
+  done
+  k=$((k + 1))
 done
 sid=""
 replay=""
@@ -759,6 +915,7 @@ while IFS= read -r line; do
       if [ "$FAKE_AIR_COMMENTARY" = "yes" ]; then
         case "$line" in *'"jetbrains":{"air":{"version":1}}'*) ;; *) exit 1 ;; esac
       fi
+      if [ "$FAKE_STALL_INIT" = "$n" ]; then continue; fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"fake"}}}\n' "$id" ;;
     session/load)
       case "$FAKE_LOAD" in
@@ -767,6 +924,10 @@ while IFS= read -r line; do
         *) replay=1 ;;
       esac ;;
     session/new)
+      if [ "$FAKE_REJECT_NEW" = "$n" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"new rejected"}}\n' "$id"
+        continue
+      fi
       sid="fresh-$n"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
       if [ "$FAKE_STALL_AFTER_NEW" = "$n" ]; then sleep 600; fi ;;
@@ -815,6 +976,7 @@ done
                 suspended: saved,
                 creating: HashMap::new(),
             }),
+            retired: super::RetiredMap::default(),
             config: crate::config::AgentConfig {
                 command: "/bin/sh".into(),
                 args: vec![script.to_string_lossy().into_owned()],
@@ -1195,6 +1357,295 @@ done
         let (session_id, texts) = prompt_once(&pool).await;
         assert_eq!(session_id.as_deref(), Some("fresh-2"));
         assert_eq!(texts, vec!["answer from 2".to_string()]);
+    }
+
+    /// Lines the fake agent `new` wrote because agent `old`, or the child it
+    /// started, was still running when `new` started.
+    #[cfg(unix)]
+    fn overlaps(dir: &std::path::Path, new: u32, old: u32) -> Vec<String> {
+        std::fs::read_to_string(dir.join("overlap"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| {
+                *line == format!("{new} started while pid-{old} ran")
+                    || *line == format!("{new} started while child-{old} ran")
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Asserts that agent `old` and its child were gone when agent `new`
+    /// started, and are gone now.
+    #[cfg(unix)]
+    fn assert_no_overlap(dir: &std::path::Path, new: u32, old: u32) {
+        assert_eq!(
+            overlaps(dir, new, old),
+            Vec::<String>::new(),
+            "agent {new} started while agent {old} ran"
+        );
+        assert!(!pid_alive(dir, &format!("pid-{old}")));
+        assert!(!pid_alive(dir, &format!("child-{old}")));
+    }
+
+    /// SIGKILLs the process group of the fake agent whose pid is in `name`.
+    #[cfg(unix)]
+    fn kill_group(dir: &std::path::Path, name: &str) {
+        let pid: i32 = std::fs::read_to_string(dir.join(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: a plain signal to the test's own agent group.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+
+    /// Stops every agent still in the pool, so no test leaves one running.
+    #[cfg(unix)]
+    async fn stop_active(pool: &super::SessionPool) {
+        let conns: Vec<_> = pool.state.read().await.active.values().cloned().collect();
+        for conn in conns {
+            conn.lock().await.stop().await.unwrap();
+        }
+    }
+
+    /// C1-c: an agent that ignores SIGTERM must be gone before the agent that
+    /// replaces it after a reset starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_waits_for_old_agent_before_respawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
+        );
+        pool.get_or_create(THREAD).await.unwrap();
+
+        pool.reset_session(THREAD).await.unwrap();
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_no_overlap(dir.path(), 2, 1);
+        stop_active(&pool).await;
+    }
+
+    /// C1-c: the same after an idle cleanup removed the connection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_cleanup_waits_for_old_agent_before_respawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
+        );
+        pool.get_or_create(THREAD).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        pool.cleanup_idle(0).await;
+        assert!(!pool.state.read().await.active.contains_key(THREAD));
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_no_overlap(dir.path(), 2, 1);
+        stop_active(&pool).await;
+    }
+
+    /// C1-c: the same after a full pool evicted the connection.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_pool_eviction_waits_for_old_agent_before_respawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
+        );
+        pool.max_sessions = 1;
+        pool.get_or_create(THREAD).await.unwrap();
+        pool.get_or_create("discord:other").await.unwrap();
+        assert!(!pool.state.read().await.active.contains_key(THREAD));
+
+        // Agent 3 replaces agent 1 for THREAD and evicts agent 2.
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_no_overlap(dir.path(), 3, 1);
+        stop_active(&pool).await;
+        kill_group(dir.path(), "pid-2");
+    }
+
+    /// C1-c: the same after the agent rejected `session/new`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rejected_session_new_waits_for_old_agent_before_respawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_REJECT_NEW", "1"), ("FAKE_IGNORE_TERM", "yes")],
+        );
+        pool.state.write().await.suspended.clear();
+
+        assert!(pool.get_or_create(THREAD).await.is_err());
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_no_overlap(dir.path(), 2, 1);
+        stop_active(&pool).await;
+    }
+
+    /// C1-c: the same after the task starting the agent was aborted during
+    /// `initialize`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn aborted_initialize_waits_for_old_agent_before_respawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[("FAKE_STALL_INIT", "1"), ("FAKE_IGNORE_TERM", "yes")],
+        ));
+        let starting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get_or_create(THREAD).await })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !agent_log(dir.path()).contains(&"1 initialize".to_string()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent 1 never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        starting.abort();
+        assert!(starting.await.unwrap_err().is_cancelled());
+
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_no_overlap(dir.path(), 2, 1);
+        stop_active(&pool).await;
+    }
+
+    /// C1-c: when the old agent's exit cannot be confirmed, the next start
+    /// for its thread fails, each time, instead of starting an agent next to
+    /// it. Once it is confirmed, the start goes ahead.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn respawn_fails_while_old_agent_cannot_be_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
+        );
+        pool.get_or_create(THREAD).await.unwrap();
+        let old = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        // Shorter than the SIGTERM grace, and the agent ignores SIGTERM.
+        old.lock()
+            .await
+            .set_stop_timeout(std::time::Duration::from_millis(100));
+
+        pool.reset_session(THREAD).await.unwrap();
+        for _ in 0..2 {
+            let err = pool
+                .get_or_create(THREAD)
+                .await
+                .expect_err("the old agent is still running");
+            assert!(err
+                .to_string()
+                .starts_with("the old agent could not be stopped"));
+            assert!(pid_alive(dir.path(), "pid-1"));
+            // No second agent was spawned.
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("spawns"))
+                    .unwrap()
+                    .trim(),
+                "1"
+            );
+        }
+
+        old.lock()
+            .await
+            .set_stop_timeout(std::time::Duration::from_secs(10));
+        pool.get_or_create(THREAD).await.unwrap();
+        assert_no_overlap(dir.path(), 2, 1);
+        stop_active(&pool).await;
+    }
+
+    /// C1-b: the child was reaped elsewhere, so `try_wait` reports ECHILD,
+    /// while a process it started is still in its group. Stopping must keep
+    /// going until the group is gone instead of reporting success.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_waits_for_the_group_when_the_child_was_reaped_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
+        );
+        pool.get_or_create(THREAD).await.unwrap();
+        let pid: i32 = std::fs::read_to_string(dir.path().join("pid-1"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: plain signal and wait calls on the test's own child.
+        unsafe {
+            assert_eq!(libc::kill(pid, libc::SIGKILL), 0);
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+        }
+        assert!(pid_alive(dir.path(), "child-1"));
+
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        conn.lock().await.stop().await.unwrap();
+        assert!(!pid_alive(dir.path(), "child-1"));
+    }
+
+    /// M1: a prompt whose task is aborted while it waits for the agent's
+    /// stdin must not leave its turn open. Otherwise a steer after the next
+    /// reply is taken as part of a turn and sent as an extra prompt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prompt_aborted_while_waiting_for_stdin_leaves_no_open_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]);
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let stdin = pool
+            .state
+            .read()
+            .await
+            .cancel_handles
+            .get(THREAD)
+            .cloned()
+            .unwrap()
+            .0;
+
+        let held = stdin.lock().await;
+        let sending = {
+            let conn = Arc::clone(&conn);
+            tokio::spawn(async move {
+                conn.lock()
+                    .await
+                    .session_prompt(vec![crate::acp::ContentBlock::Text {
+                        text: "aborted".into(),
+                    }])
+                    .await
+                    .map(|_| ())
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sending.abort();
+        assert!(sending.await.unwrap_err().is_cancelled());
+        drop(held);
+
+        prompt_once(&pool).await;
+        let pending = conn.lock().await.pending_handle();
+        assert!(pending.lock().await.is_empty());
+
+        let steer = vec![crate::acp::ContentBlock::Text {
+            text: "late".into(),
+        }];
+        assert!(pool.steer_session(THREAD, &steer).await.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            agent_log(dir.path()),
+            ["1 initialize", "1 session/load", "1 session/prompt"]
+        );
     }
 
     fn init_timeout() -> anyhow::Error {

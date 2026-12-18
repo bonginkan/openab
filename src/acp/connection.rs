@@ -130,9 +130,14 @@ pub struct AcpConnection {
     pub session_reset: bool,
     /// When the agent process was spawned; used to time startup.
     spawned_at: Instant,
-    /// Job Object holding the agent and its descendants; closing it ends them.
+    /// Set once `stop` confirmed that the agent and its descendants exited.
+    stopped: bool,
+    /// How long `stop` may take to confirm the exit.
+    stop_timeout: std::time::Duration,
+    /// Job Object the agent was created in, so every process it starts
+    /// belongs to it; closing it ends them.
     #[cfg(windows)]
-    _job: Option<job_object::JobObject>,
+    _job: job_object::JobObject,
     _reader_handle: JoinHandle<()>,
     _stderr_handle: Option<JoinHandle<()>>,
 }
@@ -407,13 +412,13 @@ where
         self.poisoned.load(Ordering::SeqCst)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_write_timeout(&self, write_timeout: std::time::Duration) {
         self.write_timeout_ms
             .store(write_timeout.as_millis() as u64, Ordering::SeqCst);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, W> {
         self.inner.lock().await
     }
@@ -426,7 +431,8 @@ where
 
     /// Write one line, bounded by the write timeout. `check` runs after the
     /// writer is taken and before anything is written; its error is returned
-    /// without writing.
+    /// without writing. A write cut off by the deadline fails with
+    /// [`WriteTimeout`].
     pub(crate) async fn write_line_if<F, Fut>(&self, data: &str, check: F) -> Result<()>
     where
         F: FnOnce() -> Fut,
@@ -434,17 +440,14 @@ where
     {
         let timeout =
             std::time::Duration::from_millis(self.write_timeout_ms.load(Ordering::SeqCst));
-        match tokio::time::timeout(timeout, self.write_unbounded(data, check)).await {
+        match tokio::time::timeout(timeout, self.write_locked(data, check)).await {
             Ok(result) => result,
-            Err(_) => Err(anyhow!(
-                "timeout writing to agent stdin after {}s",
-                timeout.as_secs()
-            )),
+            Err(_) => Err(WriteTimeout { timeout }.into()),
         }
     }
 
-    /// The write itself; callers bound it with a timeout.
-    async fn write_unbounded<F, Fut>(&self, data: &str, check: F) -> Result<()>
+    /// The write itself; `write_line_if` bounds it with the write timeout.
+    async fn write_locked<F, Fut>(&self, data: &str, check: F) -> Result<()>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
@@ -469,9 +472,28 @@ where
     }
 }
 
-/// Send one JSON-RPC request and wait for its response. The stdin write and
-/// the response wait share one `timeout`, so an agent that stops reading its
-/// stdin cannot block the caller forever. The pending entry is removed on any
+/// A write to the agent's stdin that did not finish within the write timeout.
+#[derive(Debug)]
+pub(crate) struct WriteTimeout {
+    pub(crate) timeout: std::time::Duration,
+}
+
+impl std::fmt::Display for WriteTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "timeout writing to agent stdin after {}s",
+            self.timeout.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for WriteTimeout {}
+
+/// Send one JSON-RPC request and wait for its response. The stdin write is
+/// bounded by the writer's write timeout like every other write, and the
+/// write and the response wait together by `timeout`, so an agent that stops
+/// reading its stdin cannot block the caller forever. The pending entry is removed on any
 /// failure so it does not leak. `on_written` runs once the request is flushed.
 ///
 /// A write that fails or is cut off by the timeout poisons `writer` (see
@@ -498,11 +520,20 @@ where
 
     let mut written = false;
     let exchange = async {
-        // Bounded by this request's own timeout rather than the write timeout,
-        // so a stalled write surfaces as a `RequestTimeout`.
+        // A stalled write surfaces as a `RequestTimeout`, whichever deadline
+        // cut it off.
         writer
-            .write_unbounded(data, || std::future::ready(Ok(())))
-            .await?;
+            .write_line(data)
+            .await
+            .map_err(|e| match e.downcast_ref::<WriteTimeout>() {
+                Some(write) => RequestTimeout {
+                    method: method.to_string(),
+                    written: false,
+                    timeout: write.timeout,
+                }
+                .into(),
+                None => e,
+            })?;
         written = true;
         on_written();
         rx.await
@@ -561,9 +592,14 @@ impl AcpConnection {
                 Ok(())
             });
         }
+        // Created suspended, so it runs no code (and starts no process) before
+        // it is in its Job Object; resumed once the job holds it.
         #[cfg(windows)]
         {
-            cmd.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
+            use windows_sys::Win32::System::Threading::{
+                CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED,
+            };
+            cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED);
         }
         // Clear inherited env to prevent credential leakage (e.g. DISCORD_BOT_TOKEN).
         // Only [agent].env values + essential baseline vars are passed through.
@@ -628,17 +664,8 @@ impl AcpConnection {
             .spawn()
             .map_err(|e| anyhow!("failed to spawn {command}: {e}"))?;
         let child_pgid = proc.id().and_then(|pid| i32::try_from(pid).ok());
-        // Put the agent in a Job Object right after spawn so the processes it
-        // starts belong to it too. taskkill stays as the fallback.
         #[cfg(windows)]
-        let job = match proc.raw_handle().map(job_object::JobObject::assign) {
-            Some(Ok(job)) => Some(job),
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "could not put the agent in a job object");
-                None
-            }
-            None => None,
-        };
+        let job = job_object::confine_and_resume(&mut proc).await?;
 
         let stdout = proc.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
         let stdin = proc.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
@@ -700,6 +727,8 @@ impl AcpConnection {
             last_active: Instant::now(),
             session_reset: false,
             spawned_at,
+            stopped: false,
+            stop_timeout: STOP_TIMEOUT,
             #[cfg(windows)]
             _job: job,
             _reader_handle: reader_handle,
@@ -883,7 +912,6 @@ impl AcpConnection {
             .ok_or_else(|| anyhow!("no session"))?;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        *self.notify_tx.lock().await = Some(tx);
 
         let id = self.next_id();
 
@@ -900,13 +928,25 @@ impl AcpConnection {
         );
         let data = serde_json::to_string(&req)?;
 
+        // The turn and its subscriber are registered only once the writer is
+        // held, right before the line goes out. A caller dropped while it waits
+        // for the writer then leaves no open turn behind; one dropped during
+        // the write poisons the writer, which retires the connection.
         let (resp_tx, _resp_rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .await
-            .insert(id, PendingResponse::prompt_turn(resp_tx));
-
-        if let Err(e) = self.send_raw(&data).await {
+        let pending = &self.pending;
+        let notify_tx = &self.notify_tx;
+        let write = self
+            .stdin
+            .write_line_if(&data, || async move {
+                *notify_tx.lock().await = Some(tx);
+                pending
+                    .lock()
+                    .await
+                    .insert(id, PendingResponse::prompt_turn(resp_tx));
+                Ok(())
+            })
+            .await;
+        if let Err(e) = write {
             self.pending.lock().await.remove(&id);
             *self.notify_tx.lock().await = None;
             return Err(e);
@@ -986,15 +1026,26 @@ impl AcpConnection {
     /// within [`STOP_TIMEOUT`]. Call this before starting a replacement agent,
     /// so the old one is not still running when the new one starts. An error
     /// means the exit was not confirmed and no replacement should be started.
+    /// Once the exit was confirmed, further calls return at once.
     pub(crate) async fn stop(&mut self) -> Result<()> {
-        self.stop_within(STOP_TIMEOUT).await
+        self.stop_within(self.stop_timeout).await
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_stop_timeout(&mut self, bound: std::time::Duration) {
+        self.stop_timeout = bound;
     }
 
     pub(crate) async fn stop_within(&mut self, bound: std::time::Duration) -> Result<()> {
-        match tokio::time::timeout(bound, self.terminate_and_wait()).await {
+        if self.stopped {
+            return Ok(());
+        }
+        let deadline = Instant::now() + bound;
+        match tokio::time::timeout_at(deadline, self.terminate_and_wait(deadline)).await {
             Ok(Ok(())) => {
                 // Confirmed gone: Drop must not signal an id that may be reused.
                 self.child_pgid = None;
+                self.stopped = true;
                 Ok(())
             }
             Ok(Err(e)) => Err(anyhow!("the old agent could not be stopped: {e}")),
@@ -1005,81 +1056,83 @@ impl AcpConnection {
     }
 
     /// SIGTERM the process group, SIGKILL it after [`KILL_GRACE`], and wait
-    /// until the child is reaped and no process is left in its group.
+    /// until no process is left in the group. Only the group being gone
+    /// (`kill(-pgid, 0)` failing with ESRCH) counts as stopped; any other
+    /// error is returned.
     #[cfg(unix)]
-    async fn terminate_and_wait(&mut self) -> Result<()> {
+    async fn terminate_and_wait(&mut self, _deadline: Instant) -> Result<()> {
         let Some(pgid) = self.child_pgid.filter(|pid| *pid > 0) else {
             let _ = self._proc.start_kill();
             self._proc.wait().await?;
             return Ok(());
         };
-        unsafe {
-            libc::kill(-pgid, libc::SIGTERM);
+        signal_group(pgid, libc::SIGTERM)?;
+        if let Ok(result) = tokio::time::timeout(KILL_GRACE, self.wait_group_exit(pgid)).await {
+            return result;
         }
-        if tokio::time::timeout(KILL_GRACE, self.wait_group_exit(pgid))
-            .await
-            .is_err()
-        {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-            self.wait_group_exit(pgid).await?;
-        }
-        Ok(())
+        signal_group(pgid, libc::SIGKILL)?;
+        self.wait_group_exit(pgid).await
     }
 
     #[cfg(unix)]
     async fn wait_group_exit(&mut self, pgid: i32) -> Result<()> {
         loop {
-            let reaped = self._proc.try_wait()?.is_some();
-            if reaped && !process_group_exists(pgid) {
+            // Reap the child, so it does not stay in the group as a zombie.
+            // ECHILD (reaped elsewhere) says nothing about the rest of the
+            // group; the group check below decides.
+            match self._proc.try_wait() {
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {}
+                Err(e) => return Err(anyhow!("could not wait for the agent: {e}")),
+            }
+            if !process_group_exists(pgid)? {
                 return Ok(());
             }
             tokio::time::sleep(EXIT_POLL).await;
         }
     }
 
-    /// Run `taskkill /T /F` and wait for it, end the Job Object, and wait until
-    /// the child has exited and the job holds no process. Without a job,
-    /// taskkill must have succeeded, as nothing else can show that the
-    /// descendants are gone.
+    /// Run `taskkill /T /F`, end the Job Object, and wait until the child has
+    /// exited and the job holds no process. The agent was created inside the
+    /// job, so an empty job is the confirmation that it and every process it
+    /// started are gone. A taskkill failure is reported when the job does not
+    /// empty by `deadline`.
     #[cfg(windows)]
-    async fn terminate_and_wait(&mut self) -> Result<()> {
+    async fn terminate_and_wait(&mut self, deadline: Instant) -> Result<()> {
         // taskkill first, while the agent is still there to walk its tree from.
         let taskkill = match self.child_pgid.filter(|pid| *pid > 0) {
             Some(pid) => {
                 let mut cmd = tokio::process::Command::from(taskkill_command(pid));
                 cmd.kill_on_drop(true);
-                Some(cmd.status().await)
-            }
-            None => None,
-        };
-        // The job also reaches descendants whose parent has already exited.
-        if let Some(job) = &self._job {
-            job.terminate()?;
-        }
-        let _ = self._proc.start_kill();
-        self._proc.wait().await?;
-        match &self._job {
-            // The job's process count is the confirmation; taskkill reports
-            // failure when the job already ended the processes.
-            Some(job) => {
-                while job.active_processes()? > 0 {
-                    tokio::time::sleep(EXIT_POLL).await;
+                match cmd.status().await {
+                    Ok(status) if status.success() => None,
+                    Ok(status) => Some(format!("taskkill /T /F exited with {status}")),
+                    Err(e) => Some(format!("taskkill could not run: {e}")),
                 }
             }
-            None => match taskkill {
-                Some(Ok(status)) if status.success() => {}
-                Some(Ok(status)) => return Err(anyhow!("taskkill /T /F exited with {status}")),
-                Some(Err(e)) => return Err(anyhow!("taskkill could not run: {e}")),
-                None => return Err(anyhow!("no process id to stop the agent tree by")),
-            },
+            None => Some("no process id to run taskkill on".to_string()),
+        };
+        if let Some(failure) = &taskkill {
+            tracing::warn!(error = %failure, "taskkill did not confirm the agent tree ended");
         }
-        Ok(())
+        // The job also reaches descendants whose parent has already exited.
+        self._job.terminate()?;
+        let _ = self._proc.start_kill();
+        self._proc.wait().await?;
+        loop {
+            let active = self._job.active_processes()?;
+            if active == 0 {
+                return Ok(());
+            }
+            if Instant::now() + EXIT_POLL >= deadline {
+                return Err(job_not_empty_error(active, taskkill.as_deref()));
+            }
+            tokio::time::sleep(EXIT_POLL).await;
+        }
     }
 
     #[cfg(not(any(unix, windows)))]
-    async fn terminate_and_wait(&mut self) -> Result<()> {
+    async fn terminate_and_wait(&mut self, _deadline: Instant) -> Result<()> {
         let _ = self._proc.start_kill();
         self._proc.wait().await?;
         Ok(())
@@ -1127,14 +1180,49 @@ const KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 
-/// True while any process (zombies included) is left in process group `pgid`.
+/// Whether any process (zombies included) is left in process group `pgid`.
+/// Only ESRCH means the group is gone. EPERM means a member exists that may
+/// not be signalled (macOS reports it for a zombie), so the group is still
+/// there. Any other error is returned, as the group cannot be shown gone.
 #[cfg(unix)]
-fn process_group_exists(pgid: i32) -> bool {
-    // Signal 0 only checks that the target exists.
+fn process_group_exists(pgid: i32) -> Result<bool> {
+    // SAFETY: signal 0 only checks that the target exists.
     if unsafe { libc::kill(-pgid, 0) } == 0 {
-        return true;
+        return Ok(true);
     }
-    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Ok(false),
+        Some(libc::EPERM) => Ok(true),
+        _ => Err(anyhow!("could not check process group {pgid}: {err}")),
+    }
+}
+
+/// Send `signal` to process group `pgid`. ESRCH (the group is gone) and
+/// EPERM (only members that may not be signalled, such as zombies on macOS,
+/// are left) are not errors here: the exit check that follows decides, and a
+/// group that never empties fails the stop at its deadline.
+#[cfg(unix)]
+fn signal_group(pgid: i32, signal: i32) -> Result<()> {
+    // SAFETY: plain kill(2) on the agent's own process group.
+    if unsafe { libc::kill(-pgid, signal) } == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) | Some(libc::EPERM) => Ok(()),
+        _ => Err(anyhow!("could not signal process group {pgid}: {err}")),
+    }
+}
+
+/// The error `stop` reports when processes are still in the agent's job at
+/// the deadline, with the taskkill failure, if any, that came before it.
+#[cfg(any(windows, test))]
+fn job_not_empty_error(active: u32, taskkill_failure: Option<&str>) -> anyhow::Error {
+    match taskkill_failure {
+        Some(failure) => anyhow!("{active} process(es) still in the agent's job ({failure})"),
+        None => anyhow!("{active} process(es) still in the agent's job"),
+    }
 }
 
 /// `taskkill /T /F /PID <pid>`: kills the process and its descendants.
@@ -1151,18 +1239,102 @@ fn taskkill_command(pid: i32) -> std::process::Command {
     cmd
 }
 
-/// A Windows Job Object that holds the agent and every process it starts.
+/// A Windows Job Object that holds the agent and every process it starts:
+/// the agent is created suspended and resumed only once the job holds it.
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` ends them all when the handle is
 /// closed, including descendants whose parent has already exited.
 #[cfg(windows)]
 mod job_object {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use anyhow::{anyhow, Result};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
         TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    /// Put `proc`, created with `CREATE_SUSPENDED`, into a new kill-on-close
+    /// job, then resume it. If the job cannot be confirmed to hold it, or it
+    /// cannot be resumed, the process is killed and an error is returned; the
+    /// agent never runs outside the job.
+    pub(super) async fn confine_and_resume(proc: &mut tokio::process::Child) -> Result<JobObject> {
+        let confined = match (proc.raw_handle(), proc.id()) {
+            (Some(handle), Some(pid)) => JobObject::assign(handle)
+                .map_err(|e| anyhow!("could not put the agent in a job object: {e}"))
+                .and_then(|job| {
+                    resume_process(pid)
+                        .map(|()| job)
+                        .map_err(|e| anyhow!("could not resume the agent: {e}"))
+                }),
+            _ => Err(anyhow!(
+                "the agent exited before it was put in a job object"
+            )),
+        };
+        match confined {
+            Ok(job) => Ok(job),
+            Err(e) => {
+                // The job, if any, is dropped with this error and ends what it
+                // holds; the process itself is ended here.
+                let _ = proc.start_kill();
+                let _ = proc.wait().await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Resume every thread of the suspended process `pid`. A process created
+    /// suspended has one thread, its primary thread.
+    fn resume_process(pid: u32) -> std::io::Result<()> {
+        // SAFETY: plain Win32 calls; every handle opened here is closed here,
+        // and `entry` is a correctly sized, writable buffer.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let snapshot = OwnedHandle(snapshot);
+            let mut entry = THREADENTRY32 {
+                dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+                ..Default::default()
+            };
+            let mut resumed = 0;
+            let mut more = Thread32First(snapshot.0, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if thread.is_null() {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let thread = OwnedHandle(thread);
+                    if ResumeThread(thread.0) == u32::MAX {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    resumed += 1;
+                }
+                more = Thread32Next(snapshot.0, &mut entry) != 0;
+            }
+            if resumed == 0 {
+                return Err(std::io::Error::other("no thread found to resume"));
+            }
+            Ok(())
+        }
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is owned and closed exactly once.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 
     pub(super) struct JobObject(HANDLE);
 
@@ -1440,6 +1612,56 @@ mod tests {
 
         assert!(!result.contains_key("OAB_TEST_NONEXISTENT_VAR_12345"));
         assert!(inherited.is_empty());
+    }
+}
+
+/// C1-a. The Windows tests run only on Windows.
+#[cfg(test)]
+mod stop_tests {
+    use super::job_not_empty_error;
+
+    /// A taskkill failure is not dropped: it is part of the error when the
+    /// job still holds processes at the deadline.
+    #[test]
+    fn job_not_empty_error_carries_the_taskkill_failure() {
+        assert_eq!(
+            job_not_empty_error(2, Some("taskkill /T /F exited with exit code: 128")).to_string(),
+            "2 process(es) still in the agent's job (taskkill /T /F exited with exit code: 128)"
+        );
+        assert_eq!(
+            job_not_empty_error(1, None).to_string(),
+            "1 process(es) still in the agent's job"
+        );
+    }
+
+    /// Processes the agent starts as soon as it runs are in its job, and
+    /// stopping it empties the job.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn processes_started_at_once_are_in_the_job_and_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = super::AcpConnection::spawn(
+            "cmd",
+            &[
+                "/c".to_string(),
+                "start /b ping -n 600 127.0.0.1 >NUL & ping -n 600 127.0.0.1 >NUL".to_string(),
+            ],
+            &dir.path().to_string_lossy(),
+            &std::collections::HashMap::new(),
+            &[],
+        )
+        .await
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while conn._job.active_processes().unwrap() < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the pings never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        conn.stop().await.unwrap();
+        assert_eq!(conn._job.active_processes().unwrap(), 0);
     }
 }
 
