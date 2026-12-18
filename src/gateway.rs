@@ -924,11 +924,17 @@ pub async fn run_gateway_adapter(
                                             queued: None,
                                             reset_epoch,
                                         };
+                                        #[cfg(all(test,unix))]
+                                        let review9_third = buf_msg.prompt.contains("review9B3");
                                         if let Err(e) = dispatcher
                                             .submit(thread_key, thread_channel, adapter, buf_msg)
                                             .await
                                         {
                                             error!("gateway dispatcher submit error: {e}");
+                                        }
+                                        #[cfg(all(test,unix))]
+                                        if review9_third {
+                                            crate::dispatch::REVIEW9_STAGE.store(2, std::sync::atomic::Ordering::SeqCst);
                                         }
                                         drop(turn);
                                     });
@@ -1599,5 +1605,83 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn review8_thread() {
         review8_sender_order(false, true).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn review9_lane_transition() {
+        lane_transition(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn lane_transition_without_steer() {
+        lane_transition(false).await;
+    }
+
+    /// `REVIEW9_STAGE` is shared, so the variants take turns.
+    static LANE_TRANSITION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A sends 1, B sends 2 and 3. B's 2 is paused right after its consumer
+    /// takes it, while 1's turn runs; 3 must still come after 2.
+    async fn lane_transition(steer: bool) {
+        let _turn = LANE_TRANSITION.lock().await;
+        use crate::dispatch::REVIEW9_STAGE;
+        use std::sync::atomic::Ordering;
+        REVIEW9_STAGE.store(0, Ordering::SeqCst);
+        use crate::dispatch::BatchGrouping;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[
+                ("FAKE_LOAD", "ok"),
+                ("FAKE_SLOW_INIT", "2"),
+                ("FAKE_PROMPT_SLEEP", "1"),
+            ],
+        ));
+        pool.get_or_create("telegram:A").await.unwrap();
+        let (mut ws, shutdown) =
+            connect_grouped(pool.clone(), dir.path(), steer, 10, BatchGrouping::Lane).await;
+        send_event(&mut ws, "1", "supergroup", Some("A"), "/reset").await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_until(&mut ws, "unused", |f| reply_in(f, "A", "🔄 Session reset")),
+        )
+        .await
+        .expect("reset");
+        let from_second = |id: &str, body: &str| {
+            let frame = event_frame(id, "supergroup", Some("A"), body);
+            let mut v: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+            v["sender"]["id"] = serde_json::json!("senderB");
+            Message::Text(v.to_string())
+        };
+        send_event(&mut ws, "2", "supergroup", Some("A"), "review9A1").await;
+        wait_for_log(dir.path(), "2 initialize").await;
+        ws.send(from_second("3", "review9B2")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while REVIEW9_STAGE.load(Ordering::SeqCst) != 1 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("B2 did not reach the end of drain_batch");
+        wait_for_log(dir.path(), "2 session/prompt").await;
+        ws.send(from_second("4", "review9B3")).await.unwrap();
+        let prompts = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let s = std::fs::read_to_string(dir.path().join("prompts")).unwrap_or_default();
+                if s.contains("review9B2") && s.contains("review9B3") {
+                    break s;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("three prompts");
+        let mut order: Vec<_> = ["review9A1", "review9B2", "review9B3"]
+            .into_iter()
+            .collect();
+        order.sort_by_key(|key| prompts.find(key).unwrap());
+        shutdown.send(true).unwrap();
+        stop_active(&pool).await;
+        println!("TRANSITION steer={steer} order={order:?}");
+        assert_eq!(order, ["review9A1", "review9B2", "review9B3"]);
     }
 }

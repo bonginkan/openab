@@ -158,6 +158,9 @@ struct ThreadHandle {
     adapter_kind: String,
 }
 
+/// Per dispatcher key, the thread's consumer.
+type ThreadHandles = HashMap<String, ThreadHandle>;
+
 impl ThreadHandle {
     /// Approximate number of messages still buffered in the mpsc — used for
     /// shutdown / cancel logging. Not exact: tokio's mpsc has no sync `.len()`.
@@ -309,7 +312,8 @@ pub fn dispatch_params(
 /// `submit()` from their per-message `tokio::spawn`'d tasks.
 pub struct Dispatcher {
     /// std::sync::Mutex — critical section has no .await; tokio::Mutex buys nothing here.
-    per_thread: Mutex<HashMap<String, ThreadHandle>>,
+    /// Shared with each consumer, which leaves it under the lock when it idles out.
+    per_thread: Arc<Mutex<ThreadHandles>>,
     /// Monotonic counter for `ThreadHandle.generation` (§2.5). Pre-fetched on
     /// every `submit` and consumed only when a fresh handle is inserted; wasted
     /// values are fine because generations need only be monotonic, not contiguous.
@@ -360,7 +364,7 @@ impl Dispatcher {
         idle_timeout: Duration,
     ) -> Self {
         Self {
-            per_thread: Mutex::new(HashMap::new()),
+            per_thread: Arc::new(Mutex::new(ThreadHandles::new())),
             next_generation: AtomicU64::new(0),
             target,
             max_buffered_messages,
@@ -691,6 +695,8 @@ impl Dispatcher {
                 Arc::clone(&self.in_flight),
                 Arc::clone(&self.active_reactions),
                 self.spool.clone(),
+                Arc::clone(&self.per_thread),
+                next_g,
             ));
             ThreadHandle {
                 tx,
@@ -708,7 +714,8 @@ impl Dispatcher {
     /// reset and sends under it. A reset bumps the epoch and removes the
     /// consumers under the same lock, so it comes either before the check,
     /// which drops the message, or after the send, which cancels the message
-    /// with the rest of the consumer's buffer.
+    /// with the rest of the consumer's buffer. A consumer that idles out also
+    /// leaves under this lock, and only while no room is reserved.
     async fn hand_over(
         &self,
         thread_key: &str,
@@ -729,9 +736,10 @@ impl Dispatcher {
         };
         if map
             .get(thread_key)
-            .is_none_or(|handle| handle.generation != generation)
+            .is_none_or(|handle| handle.generation != generation || handle.consumer.is_finished())
         {
-            // Removed or replaced while this waited for room: its buffer is
+            // Removed or replaced (a reset, or it left on idle), or it ended
+            // (a panic), while this waited for room: its buffer is gone or
             // being dropped, so the message goes to the next consumer.
             return HandOver::ConsumerGone(Box::new(msg), generation);
         }
@@ -972,6 +980,15 @@ fn drain_batch(
     (batch, pending)
 }
 
+// Pause only the probe's second message at an actual preemption point.
+#[cfg(all(test, unix))]
+pub(crate) static REVIEW9_STAGE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Thread keys whose consumer's idle timer has expired, for tests to wait on.
+#[cfg(test)]
+static IDLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
 #[allow(clippy::too_many_arguments)]
 async fn consumer_loop(
     thread_key: String,
@@ -985,6 +1002,8 @@ async fn consumer_loop(
     in_flight: Arc<Mutex<InFlightCounts>>,
     active_reactions: Arc<Mutex<ActiveReactions>>,
     spool: Option<Arc<QueueSpool>>,
+    registry: Arc<Mutex<ThreadHandles>>,
+    generation: u64,
 ) {
     // `pending` holds a message that exceeded the token cap for the current batch;
     // it becomes the first message of the next batch, preserving FIFO.
@@ -993,9 +1012,8 @@ async fn consumer_loop(
     loop {
         // I1: block until at least one message arrives (zero latency for first message).
         // Idle timeout: if no message arrives within `idle_timeout` the consumer
-        // exits, freeing the task and mpsc. The next `submit` for this thread_key
-        // will observe `SendError`, evict the stale entry, and lazily spawn a
-        // fresh consumer (§2.5 generation check prevents mis-eviction).
+        // leaves `registry` and exits, freeing the task and mpsc. The next `submit`
+        // for this thread_key lazily spawns a fresh consumer.
         let first = match pending.take() {
             Some(msg) => msg,
             None => match tokio::time::timeout(idle_timeout, rx.recv()).await {
@@ -1008,6 +1026,24 @@ async fn consumer_loop(
                     break;
                 }
                 Err(_elapsed) => {
+                    #[cfg(test)]
+                    IDLED.lock().unwrap().push(thread_key.clone());
+                    // `hand_over` sends under this lock. A sender that has
+                    // reserved room, or sent, keeps this consumer, which then
+                    // receives the message; any other finds it gone and goes
+                    // to a new consumer, so no accepted message is lost.
+                    {
+                        // SAFETY: no .await while this guard is held.
+                        let mut map = registry.lock().unwrap();
+                        if let Some(handle) = map.get(&thread_key) {
+                            if handle.generation == generation {
+                                if handle.tx.capacity() < handle.tx.max_capacity() {
+                                    continue;
+                                }
+                                map.remove(&thread_key);
+                            }
+                        }
+                    }
                     debug!(
                         thread_key = %thread_key,
                         channel = %thread_channel.channel_id,
@@ -1018,19 +1054,32 @@ async fn consumer_loop(
             },
         };
 
+        // Mark this thread's session in-flight for the duration of the turn so
+        // `submit`'s immediate-steer path can detect it and forward concurrent
+        // arrivals as steer prompts. Cleared on guard drop (incl. panic). Taken
+        // before `drain_batch` clears the batch's queued marks, so a taken
+        // message never counts as neither waiting nor in flight.
+        let _guard = InFlightGuard::enter(&in_flight, Dispatcher::session_key(&thread_channel));
+
         // Greedy drain up to max_batch messages or max_tokens. A token-capped
         // message comes back as `pending` still on the spool, so a restart before
         // its batch replays it.
         let (batch, next_pending) = drain_batch(first, &mut rx, &spool, max_batch, max_tokens);
         pending = next_pending;
+        #[cfg(all(test, unix))]
+        if batch[0].prompt.contains("review9B2") {
+            REVIEW9_STAGE.store(1, Ordering::SeqCst);
+            tokio::task::block_in_place(|| {
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while REVIEW9_STAGE.load(Ordering::SeqCst) < 2 {
+                    assert!(Instant::now() < deadline, "B3 did not finish submit");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        }
 
         // §2.6: read the freshest snapshot in the batch (batch is non-empty).
         let bot_present = batch.last().unwrap().other_bot_present;
-
-        // Mark this thread's session in-flight for the duration of the turn so
-        // `submit`'s immediate-steer path can detect it and forward concurrent
-        // arrivals as steer prompts. Cleared on guard drop (incl. panic).
-        let _guard = InFlightGuard::enter(&in_flight, Dispatcher::session_key(&thread_channel));
 
         dispatch_batch(
             &thread_key,
@@ -2014,6 +2063,8 @@ mod tests {
             Arc::new(Mutex::new(InFlightCounts::new())),
             Arc::new(Mutex::new(ActiveReactions::new())),
             None,
+            Arc::new(Mutex::new(ThreadHandles::new())),
+            0,
         )
         .await;
 
@@ -2140,6 +2191,8 @@ mod tests {
             Arc::new(Mutex::new(InFlightCounts::new())),
             Arc::new(Mutex::new(ActiveReactions::new())),
             Some(spool.clone()),
+            Arc::new(Mutex::new(ThreadHandles::new())),
+            0,
         )
         .await;
 
@@ -2174,6 +2227,8 @@ mod tests {
             Arc::new(Mutex::new(InFlightCounts::new())),
             Arc::new(Mutex::new(ActiveReactions::new())),
             None,
+            Arc::new(Mutex::new(ThreadHandles::new())),
+            0,
         ));
         // Wait enough for the timeout branch + a tick for the task to finish.
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -2617,5 +2672,60 @@ mod tests {
         assert_eq!(counts.lock().unwrap()[&key], 1);
         drop(p);
         assert!(counts.lock().unwrap().is_empty());
+    }
+
+    // A permit has been reserved, but the consumer's idle timer expires
+    // before the sender takes per_thread. No reset or replacement.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review9_idle_exit_after_reserve() {
+        idle_exit_after_reserve("idle", false).await;
+    }
+
+    // As above, with a reset of the thread before the hand-over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_exit_after_reserve_and_a_reset() {
+        idle_exit_after_reserve("idle-reset", true).await;
+    }
+
+    /// A consumer's idle timer expires while a sender holds room it reserved
+    /// in the consumer's buffer. Without a reset the message is delivered,
+    /// once; with one it is dropped and only the message after the reset is.
+    async fn idle_exit_after_reserve(thread: &'static str, reset: bool) {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let mut d = steer_dispatcher(mock.clone(), false);
+        d.idle_timeout = Duration::from_millis(80);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let key = format!("mock:{thread}");
+        let idled = key.clone();
+        *d.before_hand_over.lock().unwrap() = Some(Box::new(move |d: &Dispatcher| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !IDLED.lock().unwrap().contains(&idled) {
+                assert!(Instant::now() < deadline, "the consumer did not idle out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if reset {
+                d.cancel_buffered_thread("mock", thread);
+            }
+        }));
+        let mut old = make_msg("keep-me", 10);
+        old.reset_epoch = Some(d.reset_epoch("mock", thread));
+        d.submit(key.clone(), make_channel(thread), adapter.clone(), old)
+            .await
+            .unwrap();
+        if reset {
+            let mut new = make_msg("after", 10);
+            new.reset_epoch = Some(d.reset_epoch("mock", thread));
+            assert_eq!(new.reset_epoch, Some(1), "the reset did not run");
+            d.submit(key, make_channel(thread), adapter, new)
+                .await
+                .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_millis(750);
+        while mock.calls().is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let blocks: Vec<usize> = mock.calls().iter().map(|c| c.block_count).collect();
+        println!("IDLE reset={reset} submit=Ok delivered={blocks:?}");
+        assert_eq!(blocks, [2], "accepted message was lost on idle exit");
     }
 }
