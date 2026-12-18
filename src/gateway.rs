@@ -828,19 +828,28 @@ pub async fn run_gateway_adapter(
                                     if trimmed == "/reset" {
                                         let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
                                         let thread_key = format!("{}:{}", event.platform, thread_id_str);
+                                        // Hold the thread's later messages first, so none reaches the
+                                        // session being reset, then reset off this loop, so responses
+                                        // and messages for other threads keep being handled.
+                                        let hold = router.pool().hold_for_reset(&thread_key);
                                         let dropped = dispatcher.cancel_buffered_thread(event.platform.as_str(), thread_id_str);
-                                        // Fire-and-forget reply, so no deadline applies to it; a reset
-                                        // that waited too long for a start is reported as such.
-                                        let result = router.pool().reset_session(&thread_key).await;
-                                        let timeout = result.as_ref().err().and_then(|e| e.downcast_ref::<crate::acp::pool::ResetTimeout>());
-                                        let msg = match (timeout, &result, dropped) {
-                                            (Some(timeout), _, n) => timeout.reply(n),
-                                            (None, Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
-                                            (None, Ok(()), n) => format!("🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"),
-                                            (None, Err(_), 0) => "⚠️ No active session to reset.".to_string(),
-                                            (None, Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
-                                        };
-                                        let _ = send_fire_and_forget(&slash_ws_tx, &channel, &msg).await;
+                                        let pool = Arc::clone(router.pool());
+                                        let ws_tx = slash_ws_tx.clone();
+                                        tasks.spawn(async move {
+                                            // Fire-and-forget reply, so no deadline applies to it; a reset
+                                            // that ran out of time is reported as such.
+                                            let result = pool.reset_session(&thread_key).await;
+                                            drop(hold);
+                                            let timeout = result.as_ref().err().and_then(|e| e.downcast_ref::<crate::acp::pool::ResetTimeout>());
+                                            let msg = match (timeout, &result, dropped) {
+                                                (Some(timeout), _, n) => timeout.reply(n),
+                                                (None, Ok(()), 0) => "🔄 Session reset. Start a new conversation!".to_string(),
+                                                (None, Ok(()), n) => format!("🔄 Session reset. Dropped {n} buffered message(s). Start a new conversation!"),
+                                                (None, Err(_), 0) => "⚠️ No active session to reset.".to_string(),
+                                                (None, Err(_), n) => format!("🔄 Dropped {n} buffered message(s). No active session to reset."),
+                                            };
+                                            let _ = send_fire_and_forget(&ws_tx, &channel, &msg).await;
+                                        });
                                         continue;
                                     }
                                     if trimmed == "/cancel" {
@@ -942,4 +951,181 @@ pub async fn run_gateway_adapter(
         }
         backoff_secs = (backoff_secs * 2).min(MAX_BACKOFF);
     } // outer reconnect loop
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::acp::pool::tests::{fake_pool, hold_start_lock, stdin_of, stop_active};
+    use std::time::Duration;
+
+    type ServerWs = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    /// Runs the gateway adapter against a local WebSocket server standing in
+    /// for the gateway, with agents from `pool`. Returns the server's end.
+    async fn connect(
+        pool: Arc<crate::acp::SessionPool>,
+        dir: &std::path::Path,
+    ) -> (ServerWs, tokio::sync::watch::Sender<bool>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let router = Arc::new(AdapterRouter::new(
+            pool,
+            Default::default(),
+            Default::default(),
+            crate::markdown::TableMode::Off,
+            30,
+            Default::default(),
+            dir.to_string_lossy().into_owned(),
+        ));
+        let dispatcher = Arc::new(crate::dispatch::Dispatcher::with_idle_timeout(
+            router.clone(),
+            10,
+            100_000,
+            crate::dispatch::BatchGrouping::Thread,
+            Duration::from_secs(60),
+        ));
+        let params = GatewayParams {
+            url: format!("ws://{}/", listener.local_addr().unwrap()),
+            platform: "telegram".into(),
+            token: Some("test".into()),
+            bot_username: None,
+            allow_all_channels: true,
+            allowed_channels: Vec::new(),
+            allow_all_users: true,
+            allowed_users: Vec::new(),
+            streaming: false,
+            stt: Default::default(),
+            inbound_attachment_content_blocks: false,
+        };
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(run_gateway_adapter(params, shutdown_rx, dispatcher, router));
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        (ws, shutdown_tx)
+    }
+
+    async fn send_event(
+        ws: &mut ServerWs,
+        id: &str,
+        channel_type: &str,
+        thread_id: Option<&str>,
+        text: &str,
+    ) {
+        let event = serde_json::json!({
+            "schema": "openab.gateway.event.v1",
+            "event_id": id,
+            "timestamp": "",
+            "platform": "telegram",
+            "channel": {"id": "chat", "type": channel_type, "thread_id": thread_id},
+            "sender": {"id": "user", "name": "user", "display_name": "user", "is_bot": false},
+            "content": {"type": "text", "text": text},
+            "mentions": [],
+            "message_id": id,
+        });
+        ws.send(Message::Text(event.to_string())).await.unwrap();
+    }
+
+    /// Reads what the adapter sends until `wanted` matches, answering
+    /// `create_topic` requests with `topic` as the new thread.
+    async fn read_until(
+        ws: &mut ServerWs,
+        topic: &str,
+        wanted: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        loop {
+            let Message::Text(text) = ws.next().await.unwrap().unwrap() else {
+                continue;
+            };
+            let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if frame["command"] == "create_topic" {
+                let response = serde_json::json!({
+                    "schema": "openab.gateway.response.v1",
+                    "request_id": frame["request_id"],
+                    "success": true,
+                    "thread_id": topic,
+                });
+                ws.send(Message::Text(response.to_string())).await.unwrap();
+            }
+            if wanted(&frame) {
+                return frame;
+            }
+        }
+    }
+
+    fn reply_in(frame: &serde_json::Value, thread_id: &str, prefix: &str) -> bool {
+        frame["channel"]["thread_id"] == thread_id
+            && frame["content"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with(prefix))
+    }
+
+    /// A `/reset` that waits for a start in progress does not hold up the
+    /// receive loop: another thread's message, its `create_topic` response
+    /// included, is handled at once, and the reset still answers when done.
+    #[tokio::test]
+    async fn a_pending_reset_does_not_hold_up_other_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]);
+        pool.set_reset_timeout(Duration::from_secs(4));
+        let pool = Arc::new(pool);
+        pool.get_or_create("telegram:A").await.unwrap();
+        let start = hold_start_lock(&pool, "telegram:A").await;
+        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path()).await;
+
+        send_event(&mut ws, "1", "supergroup", Some("A"), "/reset").await;
+        send_event(&mut ws, "2", "supergroup", None, "hello from B").await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            read_until(&mut ws, "topic-B", |frame| {
+                reply_in(frame, "topic-B", "answer from 2")
+            }),
+        )
+        .await
+        .expect("thread B was held up by the reset of thread A");
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            read_until(&mut ws, "topic-B", |frame| {
+                reply_in(frame, "A", "⏳ Session not reset:")
+            }),
+        )
+        .await
+        .expect("the reset never answered");
+        drop(start);
+        shutdown.send(true).unwrap();
+        stop_active(&pool).await;
+    }
+
+    /// A message for the thread that arrives while its `/reset` runs off the
+    /// receive loop waits for the reset and reaches the new session.
+    #[tokio::test]
+    async fn message_after_a_reset_reaches_the_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]));
+        pool.get_or_create("telegram:A").await.unwrap();
+        // The agent takes session/cancel late, so the reset is still running
+        // when the message arrives.
+        let stdin = stdin_of(&pool, "telegram:A").await;
+        let cancel = stdin.lock().await;
+        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path()).await;
+
+        send_event(&mut ws, "1", "supergroup", Some("A"), "/reset").await;
+        send_event(&mut ws, "2", "supergroup", Some("A"), "hello again").await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(cancel);
+
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            read_until(&mut ws, "unused", |frame| {
+                reply_in(frame, "A", "answer from ")
+            }),
+        )
+        .await
+        .expect("the message was never answered");
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(!log.lines().any(|line| line == "1 session/prompt"), "{log}");
+        assert!(log.lines().any(|line| line == "2 session/prompt"), "{log}");
+        shutdown.send(true).unwrap();
+        stop_active(&pool).await;
+    }
 }

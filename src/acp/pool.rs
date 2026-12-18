@@ -58,6 +58,8 @@ pub struct SessionPool {
     stop_timeout: std::time::Duration,
     /// How long a reset waits for a start in progress for its thread.
     reset_timeout: std::time::Duration,
+    /// Threads whose later messages wait for a `/reset` in progress.
+    reset_holds: Arc<ResetHolds>,
     config: AgentConfig,
     max_sessions: usize,
     mapping_path: PathBuf,
@@ -211,20 +213,40 @@ impl Drop for Unplaced<'_> {
 /// Upper bound for a reset, waiting for a start in progress included.
 const RESET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A reset that did not finish in time because a start for the thread was
-/// still in progress. Nothing was reset; the session is as it was.
+/// What a reset that ran out of time was still waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResetWait {
+    /// The agent's stdin, to write session/cancel.
+    Cancel,
+    /// A start for the thread in progress.
+    Start,
+}
+
+/// A reset that did not finish in time. Nothing was reset; the session is
+/// as it was.
 #[derive(Debug)]
 pub(crate) struct ResetTimeout {
     pub(crate) timeout: std::time::Duration,
+    pub(crate) waiting_for: ResetWait,
 }
 
 impl std::fmt::Display for ResetTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the agent for this thread was still starting after {}s",
-            self.timeout.as_secs()
-        )
+        let secs = self.timeout.as_secs();
+        match self.waiting_for {
+            ResetWait::Cancel => {
+                write!(
+                    f,
+                    "the agent did not take the cancel request within {secs}s"
+                )
+            }
+            ResetWait::Start => {
+                write!(
+                    f,
+                    "the agent for this thread was still starting after {secs}s"
+                )
+            }
+        }
     }
 }
 
@@ -240,6 +262,61 @@ impl ResetTimeout {
             String::new()
         };
         format!("⏳ Session not reset: {self}.{dropped} Try /reset again in a moment.")
+    }
+}
+
+/// Threads with a `/reset` in progress, each with the number of its holds.
+#[derive(Default)]
+struct ResetHolds {
+    held: std::sync::Mutex<HashMap<String, usize>>,
+    released: tokio::sync::Notify,
+}
+
+impl ResetHolds {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn is_held(&self, thread_id: &str) -> bool {
+        self.lock().contains_key(thread_id)
+    }
+
+    /// Returns once no `/reset` holds `thread_id`.
+    async fn wait(&self, thread_id: &str) {
+        loop {
+            let released = self.released.notified();
+            tokio::pin!(released);
+            // Registered before the check, so a release in between wakes it.
+            released.as_mut().enable();
+            if !self.is_held(thread_id) {
+                return;
+            }
+            released.await;
+        }
+    }
+}
+
+/// Holds one thread's later messages while its `/reset` runs; see
+/// [`SessionPool::hold_for_reset`]. Dropping it releases them.
+pub struct ResetHold {
+    holds: Arc<ResetHolds>,
+    thread_id: String,
+}
+
+impl Drop for ResetHold {
+    fn drop(&mut self) {
+        {
+            let mut held = self.holds.lock();
+            if let Some(count) = held.get_mut(&self.thread_id) {
+                *count -= 1;
+                if *count == 0 {
+                    held.remove(&self.thread_id);
+                }
+            }
+        }
+        self.holds.released.notify_waiters();
     }
 }
 
@@ -329,6 +406,7 @@ impl SessionPool {
             retired: RetiredMap::default(),
             stop_timeout: STOP_TIMEOUT,
             reset_timeout: RESET_TIMEOUT,
+            reset_holds: Arc::default(),
             config,
             max_sessions,
             mapping_path,
@@ -407,13 +485,36 @@ impl SessionPool {
         self.config.codex_message_phases
     }
 
+    /// Holds the later messages of `thread_id` until the returned guard is
+    /// dropped: their start, [`Self::get_or_create`], waits for it, so they
+    /// reach the session that follows the reset and not the one it removes.
+    /// Take it as soon as a `/reset` is accepted, before anything that can
+    /// wait, and drop it once the reset is done or has failed.
+    pub fn hold_for_reset(&self, thread_id: &str) -> ResetHold {
+        *self
+            .reset_holds
+            .lock()
+            .entry(thread_id.to_string())
+            .or_default() += 1;
+        ResetHold {
+            holds: Arc::clone(&self.reset_holds),
+            thread_id: thread_id.to_string(),
+        }
+    }
+
     pub async fn get_or_create(&self, thread_id: &str) -> Result<()> {
         let create_gate = {
             let mut state = self.state.write().await;
             get_or_insert_gate(&mut state.creating, thread_id)
         };
         let (_create_guard, existing, saved_session_id) = loop {
+            // A `/reset` accepted for the thread holds its later messages
+            // until it is done, so they reach the session that follows it.
+            self.reset_holds.wait(thread_id).await;
             let create_guard = create_gate.lock().await;
+            if self.reset_holds.is_held(thread_id) {
+                continue;
+            }
 
             // An agent removed from this thread must be gone before another
             // starts for it. Every removal of the thread's connection takes
@@ -436,9 +537,24 @@ impl SessionPool {
                 Err(_) => {
                     // A turn holds the connection, maybe for long. Wait for
                     // it without the start lock, so a reset of the thread is
-                    // not held up, then check again.
+                    // not held up. Once the lock is ours, keep it while
+                    // checking: handing it back and trying again would let
+                    // the starts waiting for it pass it among themselves
+                    // without end.
                     drop(create_guard);
-                    drop(conn.lock().await);
+                    let held = Arc::clone(&conn).lock_owned().await;
+                    let current = self
+                        .state
+                        .read()
+                        .await
+                        .active
+                        .get(thread_id)
+                        .is_some_and(|active| Arc::ptr_eq(active, &conn));
+                    if current && held.alive() && !self.reset_holds.is_held(thread_id) {
+                        return Ok(());
+                    }
+                    // Removed, replaced or unusable, or a reset is pending:
+                    // check again from the start.
                 }
             }
         };
@@ -782,9 +898,9 @@ impl SessionPool {
     /// `get_or_create`, which starts a new ACP session, waits until its exit
     /// is confirmed.
     ///
-    /// The reset waits at most `reset_timeout` in all. If a start for the
-    /// thread is still in progress then, it fails with [`ResetTimeout`] and
-    /// changes nothing.
+    /// The reset waits at most `reset_timeout` in all. If session/cancel is
+    /// not written or a start for the thread is still in progress by then,
+    /// it fails with [`ResetTimeout`] and changes nothing.
     pub async fn reset_session(&self, thread_id: &str) -> Result<()> {
         let deadline = Instant::now() + self.reset_timeout;
         // Send session/cancel via the lock-free stdin handle first.
@@ -801,9 +917,23 @@ impl SessionPool {
             }))?;
             tracing::info!(session_id, "reset: sending session/cancel");
             // Bounded, and fails at once on an unusable stdin, so a stuck
-            // agent cannot hold up the reset. A write cut off here leaves the
-            // connection unusable, which the reset removes anyway.
-            let _ = tokio::time::timeout_at(deadline, stdin.write_line(&data)).await;
+            // agent cannot hold up the reset. A failed write means the agent
+            // is gone or unusable, and the reset goes on. A write that did not
+            // finish by the deadline may still be pending on the agent's
+            // stdin, so the reset stops here and changes nothing; a write cut
+            // off mid-line leaves the connection unusable, and the next start
+            // for the thread replaces it.
+            if tokio::time::timeout_at(deadline, stdin.write_line(&data))
+                .await
+                .is_err()
+            {
+                warn!(thread_id, "reset timed out writing session/cancel");
+                return Err(ResetTimeout {
+                    timeout: self.reset_timeout,
+                    waiting_for: ResetWait::Cancel,
+                }
+                .into());
+            }
         }
 
         // Wait for a start in progress for the thread, one whose task was
@@ -818,6 +948,7 @@ impl SessionPool {
             warn!(thread_id, "reset timed out waiting for a start in progress");
             return Err(ResetTimeout {
                 timeout: self.reset_timeout,
+                waiting_for: ResetWait::Start,
             }
             .into());
         };
@@ -1121,6 +1252,7 @@ done
             retired: super::RetiredMap::default(),
             stop_timeout: super::STOP_TIMEOUT,
             reset_timeout: super::RESET_TIMEOUT,
+            reset_holds: Arc::default(),
             config: crate::config::AgentConfig {
                 command: "/bin/sh".into(),
                 args: vec![script.to_string_lossy().into_owned()],
@@ -1137,7 +1269,7 @@ done
     /// Runs one prompt on the thread's connection and returns its session id
     /// and every streamed text chunk, without any adapter-side filtering.
     #[cfg(unix)]
-    async fn prompt_once(pool: &super::SessionPool) -> (Option<String>, Vec<String>) {
+    pub(crate) async fn prompt_once(pool: &super::SessionPool) -> (Option<String>, Vec<String>) {
         let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
         let mut conn = conn.lock().await;
         let (mut rx, request_id) = conn
@@ -1547,7 +1679,7 @@ done
 
     /// Stops every agent still in the pool, so no test leaves one running.
     #[cfg(unix)]
-    async fn stop_active(pool: &super::SessionPool) {
+    pub(crate) async fn stop_active(pool: &super::SessionPool) {
         let conns: Vec<_> = pool.state.read().await.active.values().cloned().collect();
         for conn in conns {
             conn.lock().await.stop().await.unwrap();
@@ -2018,6 +2150,158 @@ done
             .is_some_and(|active| Arc::ptr_eq(active, &conn)));
         pool.cancel_session(THREAD).await.unwrap();
         drop(turn);
+        stop_active(&pool).await;
+    }
+
+    /// The stdin handle `reset_session` writes session/cancel to.
+    #[cfg(unix)]
+    pub(crate) async fn stdin_of(
+        pool: &super::SessionPool,
+        thread_id: &str,
+    ) -> Arc<crate::acp::connection::StdinWriter<tokio::process::ChildStdin>> {
+        let state = pool.state.read().await;
+        Arc::clone(&state.cancel_handles.get(thread_id).unwrap().0)
+    }
+
+    /// Holds the start lock of `thread_id`, as a start in progress does.
+    #[cfg(unix)]
+    pub(crate) async fn hold_start_lock(
+        pool: &super::SessionPool,
+        thread_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = get_or_insert_gate(&mut pool.state.write().await.creating, thread_id);
+        gate.lock_owned().await
+    }
+
+    /// `waiters` starts for the thread wait while a turn holds its connection,
+    /// as cron fires on one thread do, on a single-threaded runtime. Each must
+    /// get through and run its own prompt once the turn ends.
+    #[cfg(unix)]
+    async fn waiting_starts_each_get_through(waiters: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]));
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let turn = conn.lock().await;
+        let fires: Vec<_> = (0..waiters)
+            .map(|_| {
+                let pool = Arc::clone(&pool);
+                tokio::spawn(async move {
+                    pool.get_or_create(THREAD).await.unwrap();
+                    prompt_once(&pool).await;
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(turn);
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            for fire in fires {
+                fire.await.unwrap();
+            }
+        })
+        .await
+        .expect("a waiting start never got through");
+        let prompts = agent_log(dir.path())
+            .iter()
+            .filter(|line| *line == "1 session/prompt")
+            .count();
+        assert_eq!(prompts, waiters);
+        stop_active(&pool).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_waiting_starts_each_get_through() {
+        waiting_starts_each_get_through(2).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn three_waiting_starts_each_get_through() {
+        waiting_starts_each_get_through(3).await;
+    }
+
+    /// A reset whose session/cancel cannot be written by the deadline fails
+    /// with its own error and changes nothing: the connection and its cancel
+    /// registration stay, and a later cancel still reaches the agent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_fails_when_its_cancel_cannot_be_written_in_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]);
+        pool.reset_timeout = std::time::Duration::from_millis(250);
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let stdin = stdin_of(&pool, THREAD).await;
+
+        let held = stdin.lock().await;
+        let started = std::time::Instant::now();
+        let err = pool
+            .reset_session(THREAD)
+            .await
+            .expect_err("the cancel was not written");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(err.downcast_ref::<super::ResetTimeout>().is_some());
+        drop(held);
+
+        {
+            let state = pool.state.read().await;
+            assert!(state
+                .active
+                .get(THREAD)
+                .is_some_and(|active| Arc::ptr_eq(active, &conn)));
+            assert!(state.cancel_handles.contains_key(THREAD));
+        }
+        assert!(super::lock_retired(&pool.retired).is_empty());
+        pool.cancel_session(THREAD).await.unwrap();
+        stop_active(&pool).await;
+    }
+
+    /// Messages for the thread after a `/reset` was accepted wait for it and
+    /// reach the session that follows: one that starts afterwards, and one
+    /// that was already waiting for the connection a turn held.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn messages_after_an_accepted_reset_reach_the_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]));
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let message = || {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move {
+                pool.get_or_create(THREAD).await.unwrap();
+                prompt_once(&pool).await;
+            })
+        };
+        let turn = conn.lock().await;
+        let waiting = message();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let hold = pool.hold_for_reset(THREAD);
+        let later = message();
+        // The reset's session/cancel ends the turn before the reset goes on.
+        drop(turn);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished() && !later.is_finished());
+        assert!(!agent_log(dir.path()).contains(&"1 session/prompt".to_string()));
+
+        pool.reset_session(THREAD).await.unwrap();
+        drop(hold);
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            waiting.await.unwrap();
+            later.await.unwrap();
+        })
+        .await
+        .expect("a held message never went on");
+        let log = agent_log(dir.path());
+        assert!(!log.contains(&"1 session/prompt".to_string()), "{log:?}");
+        let prompts = log
+            .iter()
+            .filter(|line| *line == "2 session/prompt")
+            .count();
+        assert_eq!(prompts, 2, "{log:?}");
         stop_active(&pool).await;
     }
 

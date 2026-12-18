@@ -1464,14 +1464,14 @@ impl Handler {
         // /reset clears every lane's buffer in this thread and tears down the shared
         // ACP session — the next message in the thread starts a fresh conversation.
         let session_key = format!("discord:{}", cmd.channel_id.get());
-        let dropped = self
-            .dispatcher
-            .cancel_buffered_thread("discord", &cmd.channel_id.get().to_string());
 
         reset_with_deferred_reply(
             self.router.pool(),
             &session_key,
-            dropped,
+            || {
+                self.dispatcher
+                    .cancel_buffered_thread("discord", &cmd.channel_id.get().to_string())
+            },
             || async move {
                 let response = CreateInteractionResponse::Defer(
                     CreateInteractionResponseMessage::new().ephemeral(true),
@@ -1935,21 +1935,29 @@ impl Handler {
 /// anything that can wait, then `reply` with the outcome. Discord wants the
 /// first response within 3 s, and a reset can wait for a start in progress,
 /// such as one a cron job began, which aborting the dispatcher's consumers
-/// does not reach. `dropped` is the number of buffered messages discarded.
-async fn reset_with_deferred_reply<D, DF, R, RF>(
+/// does not reach. The thread's later messages are held from the start
+/// until the reset is done, so none reaches the session being reset.
+/// `cancel_buffered` discards the thread's buffered messages and returns
+/// how many.
+async fn reset_with_deferred_reply<C, D, DF, R, RF>(
     pool: &crate::acp::SessionPool,
     session_key: &str,
-    dropped: usize,
+    cancel_buffered: C,
     defer: D,
     reply: R,
 ) where
+    C: FnOnce() -> usize,
     D: FnOnce() -> DF,
     DF: std::future::Future<Output = ()>,
     R: FnOnce(String) -> RF,
     RF: std::future::Future<Output = ()>,
 {
+    let hold = pool.hold_for_reset(session_key);
+    let dropped = cancel_buffered();
     defer().await;
-    let msg = match pool.reset_session(session_key).await {
+    let result = pool.reset_session(session_key).await;
+    drop(hold);
+    let msg = match result {
         Ok(()) if dropped > 0 => {
             format!("🔄 Session reset. Dropped {dropped} buffered message(s). Start a new conversation!")
         }
@@ -2977,7 +2985,7 @@ mod tests {
         reset_with_deferred_reply(
             &pool,
             key,
-            0,
+            || 0,
             || async {
                 events
                     .lock()
@@ -2999,6 +3007,47 @@ mod tests {
         );
         assert!(events[1].1 >= std::time::Duration::from_millis(500));
         starting.abort();
+    }
+
+    /// A message for the thread that arrives while the `/reset` response is
+    /// still being deferred waits for the reset and reaches the new session,
+    /// not the agent being reset.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn message_during_a_deferred_reset_reaches_the_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::acp::pool::tests::fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok")],
+        ));
+        let key = "discord:thread";
+        pool.get_or_create(key).await.unwrap();
+
+        let message = {
+            let pool = Arc::clone(&pool);
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                pool.get_or_create(key).await.unwrap();
+                crate::acp::pool::tests::prompt_once(&pool).await;
+            }
+        };
+        let reset = reset_with_deferred_reply(
+            &pool,
+            key,
+            || 0,
+            || tokio::time::sleep(std::time::Duration::from_millis(300)),
+            |msg| async move { assert!(msg.starts_with("🔄 Session reset."), "{msg}") },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(reset, message)
+        })
+        .await
+        .expect("the reset or the message never finished");
+
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(!log.lines().any(|line| line == "1 session/prompt"), "{log}");
+        assert!(log.lines().any(|line| line == "2 session/prompt"), "{log}");
+        crate::acp::pool::tests::stop_active(&pool).await;
     }
 
     // --- resolve_mentions tests ---
