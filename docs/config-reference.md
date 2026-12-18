@@ -294,7 +294,7 @@ Session pool settings for managing concurrent agent sessions.
 
 ## `[hooks]`
 
-Lifecycle hooks that run custom scripts at specific points during the container lifecycle. See [hooks.md](hooks.md) for full documentation and examples.
+Optional scripts can run at startup, shutdown or before a prompt. See [hooks.md](hooks.md) for examples.
 
 ### `[hooks.pre_boot]`
 
@@ -304,7 +304,11 @@ Runs **before** agent pool creation. Use for bootstrapping files, syncing from S
 
 Runs **after** pool shutdown on SIGTERM. Use for backing up state, syncing to S3.
 
-Both hooks share the same fields:
+### `[hooks.pre_prompt]`
+
+Runs for each accepted message, including each sender in a batch. The script receives the sender JSON on stdin. OpenAB wraps up to 16 KiB of UTF-8 stdout as untrusted `<injected_context>` after the sender block. Empty output adds nothing. Only `<sender_context>` supplies sender identity. See the [input and failure contract](hooks.md#per-request-context).
+
+### Shared hook fields
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -312,8 +316,8 @@ Both hooks share the same fields:
 | `inline` | string | — | Script content (written to temp file and executed). |
 | `url` | string | — | Remote script URL (max 1 MiB). |
 | `sha256` | string | — | Required with `url` — hex-encoded SHA-256 checksum. |
-| `timeout_seconds` | u64 | `60` | Max wall-clock seconds before the script is killed. |
-| `on_failure` | string | `"abort"` | `"abort"` exits openab; `"warn"` logs and continues. |
+| `timeout_seconds` | u64 | `60` | Wall-clock limit in seconds. For `pre_prompt` the valid range is 1–60, including script resolution. |
+| `on_failure` | string | `"abort"` | `"abort"` fails the current operation (only this request for `pre_prompt`). `"warn"` logs and continues without hook output. |
 
 > Exactly one of `script`, `inline`, or `url` must be set. `script` must be an absolute path. `url` requires `sha256`.
 

@@ -196,6 +196,7 @@ impl Default for SteeringConfig {
 pub struct HooksConfig {
     pub pre_boot: Option<HookConfig>,
     pub pre_shutdown: Option<HookConfig>,
+    pub pre_prompt: Option<HookConfig>,
 }
 
 /// Failure policy for a hook.

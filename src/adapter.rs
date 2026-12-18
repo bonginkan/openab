@@ -877,6 +877,7 @@ async fn move_file(source: &Path, destination: &Path) -> Result<()> {
 /// streaming edits, and controlling reactions. Platform-independent.
 pub struct AdapterRouter {
     pool: Arc<SessionPool>,
+    pub(crate) pre_prompt: Option<crate::config::HookConfig>,
     reactions_config: ReactionsConfig,
     live_status_config: LiveStatusConfig,
     table_mode: TableMode,
@@ -1014,6 +1015,7 @@ impl AdapterRouter {
     ) -> Self {
         Self {
             pool,
+            pre_prompt: None,
             reactions_config,
             live_status_config,
             table_mode,
@@ -1021,6 +1023,11 @@ impl AdapterRouter {
             pending_steer_separators: Arc::new(Mutex::new(HashMap::new())),
             outbound_attachments: OutboundAttachments::new(attachments_config, agent_working_dir),
         }
+    }
+
+    pub fn with_pre_prompt(mut self, hook: Option<crate::config::HookConfig>) -> Self {
+        self.pre_prompt = hook;
+        self
     }
 
     /// Access the underlying session pool (e.g. for config option queries).
@@ -1035,6 +1042,7 @@ impl AdapterRouter {
 
     /// Pack one arrival event into ContentBlocks. Per-arrival layout:
     ///   Text { "<sender_context>\n{json}\n</sender_context>\n\n" } <- delimiter
+    ///   [Optional untrusted pre_prompt block, first in extra_blocks]
     ///   [Text blocks from extra_blocks (e.g. STT transcripts)]
     ///   Text { "{prompt}" }                                       <- omitted if empty
     ///   [non-Text blocks from extra_blocks (e.g. Image)]
@@ -1074,10 +1082,16 @@ impl AdapterRouter {
     pub async fn handle_message(
         &self,
         adapter: &Arc<dyn ChatAdapter>,
-        ctx: MessageContext,
+        mut ctx: MessageContext,
     ) -> Result<()> {
         tracing::debug!(platform = adapter.platform(), "processing message");
 
+        // Direct arrivals (cron) bypass the dispatcher.
+        if let Some(text) =
+            crate::hooks::pre_prompt(self.pre_prompt.as_ref(), &ctx.sender_json).await?
+        {
+            ctx.extra_blocks.insert(0, ContentBlock::Text { text });
+        }
         let content_blocks =
             Self::pack_arrival_event(&ctx.sender_json, &ctx.prompt, ctx.extra_blocks);
 
@@ -1156,13 +1170,14 @@ impl AdapterRouter {
     pub async fn steer_prompt_blocks(
         &self,
         thread_key: &str,
-        content_blocks: Vec<ContentBlock>,
+        mut content_blocks: Vec<ContentBlock>,
+        injected: Option<&str>,
     ) -> Result<()> {
         // Record the steer prompt text so the in-flight recv loop can seal the
         // pre-steer message and head the continuation post with it. The actual
         // post split happens on the first post-steer text chunk (in the recv
         // loop), so the new continuation message lands below the user's steer.
-        let steer_text = steer_prompt_text(&content_blocks);
+        let steer_text = prepare_steer(&mut content_blocks, injected);
         {
             let mut pending = self.pending_steer_separators.lock().await;
             pending.insert(thread_key.to_string(), steer_text);
@@ -1917,6 +1932,21 @@ fn append_text_chunk(text_buf: &mut String, chunk: &str, separate_response: bool
         text_buf.push('\n');
     }
     text_buf.push_str(chunk);
+}
+
+/// Compute the public quote from the original input before adding private
+/// context to the agent's copy, immediately after the sender delimiter.
+fn prepare_steer(blocks: &mut Vec<ContentBlock>, injected: Option<&str>) -> String {
+    let quote = steer_prompt_text(blocks);
+    if let Some(text) = injected {
+        blocks.insert(
+            1,
+            ContentBlock::Text {
+                text: text.to_owned(),
+            },
+        );
+    }
+    quote
 }
 
 /// Concatenate the text of a steer prompt's content blocks (non-text blocks,
@@ -3004,6 +3034,16 @@ mod tests {
             steer_prompt_text(&blocks),
             "use bun instead\nand add a test"
         );
+    }
+
+    #[test]
+    fn pre_prompt_steer_context_is_private_to_the_agent() {
+        let mut blocks = AdapterRouter::pack_arrival_event("{}", "public", vec![]);
+        let context = "<injected_context>private</injected_context>";
+        assert_eq!(prepare_steer(&mut blocks, Some(context)), "public");
+        assert!(matches!(&blocks[0], ContentBlock::Text {text} if is_sender_context_block(text)));
+        assert!(matches!(&blocks[1], ContentBlock::Text {text} if text == context));
+        assert!(matches!(&blocks[2], ContentBlock::Text {text} if text == "public"));
     }
 
     #[test]
