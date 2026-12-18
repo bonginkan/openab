@@ -58,6 +58,55 @@ pub struct BufferedMessage {
     /// buffered; carried so the consumer can ack (remove) it on pickup, and so a
     /// message replayed from the spool skips re-persisting.
     pub spool_id: Option<u64>,
+    /// Marks this message as waiting for a turn in its session, so a later
+    /// message is not steered into the running turn ahead of it (I3). `None`
+    /// from the adapters; set by `submit` when the message is buffered and
+    /// cleared when the consumer takes it into a batch.
+    pub queued: Option<QueuedMark>,
+    /// The thread's [`Dispatcher::reset_epoch`] when the message was received.
+    /// A message received before a reset of its thread is dropped instead of
+    /// reaching the session after the reset. `None` skips the check, as for a
+    /// message whose thread is created for it.
+    pub reset_epoch: Option<u64>,
+}
+
+/// Per session key, the number of buffered messages not yet taken into a turn.
+type QueuedCounts = HashMap<String, usize>;
+
+/// Counts one buffered message as waiting for a turn in its session for as
+/// long as it lives, so a message that is cancelled or dropped with its
+/// consumer stops counting too.
+pub struct QueuedMark {
+    counts: Arc<Mutex<QueuedCounts>>,
+    session_key: String,
+}
+
+impl QueuedMark {
+    fn enter(counts: &Arc<Mutex<QueuedCounts>>, session_key: String) -> Self {
+        // SAFETY: no .await while this guard is held.
+        *counts
+            .lock()
+            .unwrap()
+            .entry(session_key.clone())
+            .or_insert(0) += 1;
+        Self {
+            counts: Arc::clone(counts),
+            session_key,
+        }
+    }
+}
+
+impl Drop for QueuedMark {
+    fn drop(&mut self) {
+        // SAFETY: no .await while this guard is held.
+        let mut counts = self.counts.lock().unwrap();
+        if let Some(count) = counts.get_mut(&self.session_key) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.session_key);
+            }
+        }
+    }
 }
 
 /// How `thread_key` is built for the dispatcher's per-thread map.
@@ -263,6 +312,12 @@ pub struct Dispatcher {
     /// dispatcher key, because the ACP session is shared per-thread across lanes.
     /// Only consulted when `immediate_steer` is on.
     in_flight: Arc<Mutex<InFlightSet>>,
+    /// Buffered messages per session key that no turn has taken yet. While a
+    /// session has any, a new message is buffered behind them, not steered.
+    queued: Arc<Mutex<QueuedCounts>>,
+    /// Per session key, how many times the thread has been reset (see
+    /// `cancel_buffered_thread`). Missing means never.
+    reset_epochs: Mutex<HashMap<String, u64>>,
     /// Active reaction controller per in-flight session. Used by mid-turn
     /// steering to move status reactions to the newest triggering message.
     active_reactions: Arc<Mutex<ActiveReactions>>,
@@ -293,6 +348,8 @@ impl Dispatcher {
             idle_timeout,
             immediate_steer: false,
             in_flight: Arc::new(Mutex::new(InFlightSet::new())),
+            queued: Arc::new(Mutex::new(QueuedCounts::new())),
+            reset_epochs: Mutex::new(HashMap::new()),
             active_reactions: Arc::new(Mutex::new(ActiveReactions::new())),
             spool: None,
         }
@@ -341,6 +398,54 @@ impl Dispatcher {
         format!("{}:{}", thread_channel.platform, logical_thread_id)
     }
 
+    /// The thread's current reset epoch, for [`BufferedMessage::reset_epoch`].
+    /// An adapter takes it when it receives a message, in the order it
+    /// receives messages and resets of the thread.
+    pub fn reset_epoch(&self, platform: &str, thread_id: &str) -> u64 {
+        // SAFETY: no .await while this guard is held.
+        self.reset_epochs
+            .lock()
+            .unwrap()
+            .get(&format!("{platform}:{thread_id}"))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Drops `msg` if it was received before the latest reset of its thread,
+    /// so it does not reach the session after the reset. Returns the message
+    /// otherwise.
+    fn unless_received_before_reset(
+        &self,
+        thread_channel: &ChannelRef,
+        msg: BufferedMessage,
+    ) -> Option<BufferedMessage> {
+        let Some(epoch) = msg.reset_epoch else {
+            return Some(msg);
+        };
+        let session_key = Dispatcher::session_key(thread_channel);
+        let current = {
+            // SAFETY: no .await while this guard is held.
+            self.reset_epochs
+                .lock()
+                .unwrap()
+                .get(&session_key)
+                .copied()
+                .unwrap_or(0)
+        };
+        if epoch == current {
+            return Some(msg);
+        }
+        info!(
+            session_key = %session_key,
+            sender = %msg.sender_name,
+            "dropped a message received before the thread was reset"
+        );
+        if let (Some(spool), Some(id)) = (self.spool.as_ref(), msg.spool_id) {
+            spool.remove(id);
+        }
+        None
+    }
+
     /// Submit one arrival event for the given thread.
     ///
     /// - If the thread has no active consumer, one is spawned lazily.
@@ -352,13 +457,20 @@ impl Dispatcher {
     /// `adapter` is passed per-call (not stored on `Dispatcher`) because the
     /// Discord adapter is constructed inside serenity's `ready` callback via
     /// `OnceLock` — after the Dispatcher is built in `main.rs`.
+    ///
+    /// A message received before a reset of its thread is dropped, whether it
+    /// arrives here late, falls back from a refused steer, or is re-sent after
+    /// its consumer was cancelled.
     pub async fn submit(
         &self,
         thread_key: String,
         thread_channel: ChannelRef,
         adapter: Arc<dyn ChatAdapter>,
-        mut msg: BufferedMessage,
+        msg: BufferedMessage,
     ) -> Result<(), DispatchError> {
+        let Some(msg) = self.unless_received_before_reset(&thread_channel, msg) else {
+            return Ok(());
+        };
         let cap = self.max_buffered_messages;
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
@@ -367,13 +479,16 @@ impl Dispatcher {
         // Immediate-steer fast path: if a turn is already in flight for this
         // thread's session, forward the message straight to the agent as a steer
         // prompt (concurrent with the running turn) instead of buffering it for
-        // the next turn. When the flag is off this branch is never taken and the
-        // I2 batching path below is unchanged.
+        // the next turn. A message that arrived earlier and still waits for a
+        // turn goes first (I3), so while the session has one this message is
+        // buffered behind it. When the flag is off this branch is never taken
+        // and the I2 batching path below is unchanged.
         if self.immediate_steer {
             let session_key = Dispatcher::session_key(&thread_channel);
             let in_flight = {
-                // SAFETY: no .await while this guard is held.
-                self.in_flight.lock().unwrap().contains(&session_key)
+                // SAFETY: no .await while these guards are held.
+                !self.queued.lock().unwrap().contains_key(&session_key)
+                    && self.in_flight.lock().unwrap().contains(&session_key)
             };
             if in_flight {
                 let active_reactions = {
@@ -432,6 +547,10 @@ impl Dispatcher {
             }
         }
 
+        let Some(mut msg) = self.unless_received_before_reset(&thread_channel, msg) else {
+            return Ok(());
+        };
+
         // Persist to the durable spool before buffering, so a restart replays it.
         // Fresh messages (`spool_id == None`) are appended; a message replayed from
         // the spool already has an id and is not re-persisted.
@@ -454,6 +573,10 @@ impl Dispatcher {
                 msg.spool_id = Some(spool.append(persisted));
             }
         }
+        msg.queued = Some(QueuedMark::enter(
+            &self.queued,
+            Dispatcher::session_key(&thread_channel),
+        ));
 
         // Pre-fetch a generation in case we end up inserting a fresh handle.
         // Wasted if the entry already exists; generations need only be monotonic.
@@ -512,7 +635,9 @@ impl Dispatcher {
                 let mut map = self.per_thread.lock().unwrap();
                 Self::try_evict_locked(&mut map, &thread_key, my_generation);
             }
-            let failed_msg = e.0;
+            let Some(failed_msg) = self.unless_received_before_reset(&thread_channel, e.0) else {
+                return Ok(());
+            };
 
             // Retry: spawn a fresh consumer and re-send. If this also fails,
             // surface the error to the user.
@@ -594,6 +719,17 @@ impl Dispatcher {
     pub fn cancel_buffered_thread(&self, platform: &str, thread_id: &str) -> usize {
         let prefix = format!("{platform}:{thread_id}");
         let lane_prefix = format!("{prefix}:");
+        // Messages received before this point and not yet buffered are dropped
+        // when they reach `submit`, so none reaches the session after the reset.
+        {
+            // SAFETY: no .await while this guard is held.
+            *self
+                .reset_epochs
+                .lock()
+                .unwrap()
+                .entry(prefix.clone())
+                .or_insert(0) += 1;
+        }
         // SAFETY: no .await while this guard is held — function is sync.
         let mut map = self.per_thread.lock().unwrap();
         let keys: Vec<String> = map
@@ -773,20 +909,21 @@ fn ack_pickup(spool: &Option<Arc<QueueSpool>>, msg: &BufferedMessage) {
 /// dispatched nor buffered anywhere durable — a kill before the next batch would
 /// lose it, defeating the durable spool.
 fn drain_batch(
-    first: BufferedMessage,
+    mut first: BufferedMessage,
     rx: &mut tokio::sync::mpsc::Receiver<BufferedMessage>,
     spool: &Option<Arc<QueueSpool>>,
     max_batch: usize,
     max_tokens: usize,
 ) -> (Vec<BufferedMessage>, Option<BufferedMessage>) {
     ack_pickup(spool, &first);
+    first.queued = None;
     let mut cumulative_tokens = first.estimated_tokens;
     let mut batch = vec![first];
     let mut pending = None;
 
     while batch.len() < max_batch {
         match rx.try_recv() {
-            Ok(more) => {
+            Ok(mut more) => {
                 if cumulative_tokens + more.estimated_tokens > max_tokens {
                     // Token cap — carry to the next batch (FIFO preserved). Left
                     // on the spool until it is actually dispatched.
@@ -794,6 +931,7 @@ fn drain_batch(
                     break;
                 }
                 ack_pickup(spool, &more);
+                more.queued = None;
                 cumulative_tokens += more.estimated_tokens;
                 batch.push(more);
             }
@@ -1031,6 +1169,11 @@ pub fn estimate_tokens(prompt: &str, extra_blocks: &[ContentBlock]) -> usize {
 /// for every message before spawning its task; the task waits on the returned
 /// [`ArrivalTurn`] before it submits, so it reaches the dispatcher after the
 /// message received before it. Messages for other threads do not wait.
+///
+/// The dispatcher keeps the order from there: a message is not steered into a
+/// turn while an earlier one of its session still waits for a turn
+/// ([`QueuedMark`]), and one received before a reset of its thread does not
+/// reach the session after it ([`BufferedMessage::reset_epoch`]).
 #[derive(Default)]
 pub struct ArrivalOrder {
     last: HashMap<String, tokio::sync::oneshot::Receiver<()>>,
@@ -1780,6 +1923,8 @@ mod tests {
             estimated_tokens: tokens,
             other_bot_present: false,
             spool_id: None,
+            queued: None,
+            reset_epoch: None,
         }
     }
 
@@ -2201,5 +2346,129 @@ mod tests {
             set.lock().unwrap().is_empty(),
             "guard drop must clear the flag"
         );
+    }
+
+    // A message still waiting for a turn goes first (I3): while one does, a
+    // later message for the session is buffered behind it instead of being
+    // steered into the running turn. Once none waits, steering resumes.
+    #[tokio::test]
+    async fn submit_buffers_behind_a_message_still_waiting_for_a_turn() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let d = steer_dispatcher(mock.clone(), true);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let session_key = Dispatcher::session_key(&make_channel("T"));
+        d.in_flight.lock().unwrap().insert(session_key.clone());
+        let waiting = QueuedMark::enter(&d.queued, session_key.clone());
+
+        d.submit(
+            "mock:T".into(),
+            make_channel("T"),
+            adapter.clone(),
+            make_msg("later", 10),
+        )
+        .await
+        .expect("submit should buffer");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(mock.steers().is_empty(), "the later message overtook");
+        assert_eq!(mock.calls().len(), 1, "the later message waits for a turn");
+
+        drop(waiting);
+        assert!(d.queued.lock().unwrap().is_empty());
+        d.in_flight.lock().unwrap().insert(session_key);
+        d.submit(
+            "mock:T".into(),
+            make_channel("T"),
+            adapter,
+            make_msg("steer me", 10),
+        )
+        .await
+        .expect("submit should steer");
+        assert_eq!(mock.steers().len(), 1, "nothing waits, so it steers");
+    }
+
+    // Messages a reset cancels stop counting as waiting, so steering resumes
+    // for the session after the reset.
+    #[tokio::test]
+    async fn cancelled_messages_stop_holding_back_steers() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let d = steer_dispatcher(mock.clone(), true);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let session_key = Dispatcher::session_key(&make_channel("T"));
+        let (tx, rx) = tokio::sync::mpsc::channel::<BufferedMessage>(4);
+        let mut buffered = make_msg("buffered", 10);
+        buffered.queued = Some(QueuedMark::enter(&d.queued, session_key.clone()));
+        tx.send(buffered).await.unwrap();
+        let consumer = tokio::spawn(async move {
+            let _rx = rx;
+            std::future::pending::<()>().await;
+        });
+        d.per_thread.lock().unwrap().insert(
+            "mock:T".into(),
+            ThreadHandle {
+                tx,
+                consumer,
+                generation: 0,
+                channel_id: "T".into(),
+                adapter_kind: "mock".into(),
+            },
+        );
+
+        assert_eq!(d.cancel_buffered_thread("mock", "T"), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !d.queued.lock().unwrap().is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "the cancelled message still counts"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        d.in_flight.lock().unwrap().insert(session_key);
+        d.submit(
+            "mock:T".into(),
+            make_channel("T"),
+            adapter,
+            make_msg("steer me", 10),
+        )
+        .await
+        .expect("submit should steer");
+        assert_eq!(mock.steers().len(), 1);
+    }
+
+    // A message received before a reset of its thread is dropped, not steered
+    // or buffered into the session after the reset; one received after it
+    // goes through.
+    #[tokio::test]
+    async fn messages_received_before_a_reset_are_dropped() {
+        let mock = Arc::new(MockDispatchTarget::new());
+        let d = steer_dispatcher(mock.clone(), true);
+        let adapter: Arc<dyn ChatAdapter> = Arc::new(MockChatAdapter);
+        let mut before = make_msg("before", 10);
+        before.reset_epoch = Some(d.reset_epoch("mock", "T"));
+        d.cancel_buffered_thread("mock", "T");
+        let mut after = make_msg("after", 10);
+        after.reset_epoch = Some(d.reset_epoch("mock", "T"));
+
+        d.in_flight
+            .lock()
+            .unwrap()
+            .insert(Dispatcher::session_key(&make_channel("T")));
+        let mut steered = make_msg("before, steered", 10);
+        steered.reset_epoch = before.reset_epoch;
+        d.submit("mock:T".into(), make_channel("T"), adapter.clone(), steered)
+            .await
+            .unwrap();
+        assert!(
+            mock.steers().is_empty(),
+            "a message from before the reset steered"
+        );
+        d.in_flight.lock().unwrap().clear();
+
+        for msg in [before, after] {
+            d.submit("mock:T".into(), make_channel("T"), adapter.clone(), msg)
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(mock.calls().len(), 1, "only the message after the reset");
     }
 }

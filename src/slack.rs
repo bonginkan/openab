@@ -17,6 +17,10 @@ use tokio_tungstenite::tungstenite;
 use tracing::{debug, error, info, warn};
 
 const SLACK_API: &str = "https://slack.com/api";
+/// Deadline for one Slack Web API call, from connecting until the response
+/// body is read. A message's handling waits on these calls (user names, bot
+/// identity, context recovery) while the thread's later messages wait for it.
+const SLACK_API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const SLACK_EVENT_DEDUPE_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 // Slack returns at most 100 messages for a time-bounded history query. After-side
 // context is only usable when this complete page reaches the target boundary.
@@ -69,6 +73,10 @@ const PARTICIPATION_CACHE_MAX: usize = 1000;
 
 pub struct SlackAdapter {
     client: reqwest::Client,
+    /// Base URL of the Slack Web API.
+    api_base: String,
+    /// Deadline for each Web API call.
+    api_timeout: std::time::Duration,
     bot_token: String,
     bot_user_id: tokio::sync::OnceCell<String>,
     workspace_host: tokio::sync::OnceCell<String>,
@@ -92,6 +100,8 @@ impl SlackAdapter {
     ) -> Self {
         Self {
             client: reqwest::Client::new(),
+            api_base: SLACK_API.to_string(),
+            api_timeout: SLACK_API_TIMEOUT,
             bot_token,
             bot_user_id: tokio::sync::OnceCell::new(),
             workspace_host: tokio::sync::OnceCell::new(),
@@ -167,7 +177,8 @@ impl SlackAdapter {
     async fn api_post(&self, method: &str, body: serde_json::Value) -> Result<serde_json::Value> {
         let resp = self
             .client
-            .post(format!("{SLACK_API}/{method}"))
+            .post(format!("{}/{method}", self.api_base))
+            .timeout(self.api_timeout)
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .header("Content-Type", "application/json; charset=utf-8")
             .json(&body)
@@ -188,7 +199,8 @@ impl SlackAdapter {
     ) -> Result<serde_json::Value> {
         let resp = self
             .client
-            .post(format!("{SLACK_API}/{method}"))
+            .post(format!("{}/{method}", self.api_base))
+            .timeout(self.api_timeout)
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .form(form)
             .send()
@@ -206,7 +218,8 @@ impl SlackAdapter {
     async fn api_get(&self, method: &str, params: &[(&str, &str)]) -> Result<serde_json::Value> {
         let resp = self
             .client
-            .get(format!("{SLACK_API}/{method}"))
+            .get(format!("{}/{method}", self.api_base))
+            .timeout(self.api_timeout)
             .header("Authorization", format!("Bearer {}", self.bot_token))
             .query(params)
             .send()
@@ -2038,6 +2051,8 @@ async fn handle_message(
         estimated_tokens,
         other_bot_present,
         spool_id: None,
+        queued: None,
+        reset_epoch: None,
     };
     match dispatcher
         .submit(thread_key, thread_channel, adapter_dyn, buf_msg)
@@ -3019,6 +3034,191 @@ mod tests {
         assert!(
             !adapter.use_streaming(true),
             "should NOT stream when other bot present"
+        );
+    }
+
+    /// Records the prompts dispatched to it, for tests that drive
+    /// `handle_message` through a real dispatcher.
+    struct RecordingTarget {
+        reactions: crate::config::ReactionsConfig,
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl crate::dispatch::DispatchTarget for RecordingTarget {
+        fn reactions_config(&self) -> &crate::config::ReactionsConfig {
+            &self.reactions
+        }
+
+        async fn ensure_session(&self, _session_key: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stream_prompt_blocks(
+            &self,
+            _adapter: &Arc<dyn ChatAdapter>,
+            _session_key: &str,
+            content_blocks: Vec<ContentBlock>,
+            _thread_channel: &ChannelRef,
+            _reactions: Arc<crate::reactions::StatusReactionController>,
+            _other_bot_present: bool,
+        ) -> Result<()> {
+            let text = content_blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>();
+            self.prompts.lock().unwrap().push(text);
+            Ok(())
+        }
+
+        async fn steer_prompt_blocks(
+            &self,
+            _session_key: &str,
+            _content_blocks: Vec<ContentBlock>,
+        ) -> Result<()> {
+            Err(anyhow!("no turn to steer"))
+        }
+    }
+
+    /// A Slack Web API on a local port that never answers `users.info` for
+    /// `held_user` and answers every other call with `ok`. Returns its base URL.
+    async fn mock_slack_api(held_user: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let body_start = loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                        if let Some(i) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&request[..body_start]).to_ascii_lowercase();
+                    let length = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while request.len() < body_start + length {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let body = String::from_utf8_lossy(&request[body_start..]).into_owned();
+                    if head.starts_with("post /users.info") && body.contains(held_user) {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        return;
+                    }
+                    let reply = r#"{"ok":true,"user_id":"UBOT"}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A user-name lookup that never answers holds up the thread's next
+    /// message only until the lookup's deadline: the first message goes on
+    /// with the user ID as its name, and both reach the agent once each, in
+    /// the order they were received.
+    #[tokio::test]
+    async fn a_hanging_name_lookup_does_not_hold_up_the_thread() {
+        let mut adapter = SlackAdapter::new(
+            "xoxb-test".into(),
+            std::time::Duration::from_secs(300),
+            AllowBots::Mentions,
+        );
+        adapter.api_base = mock_slack_api("U_HELD").await;
+        adapter.api_timeout = std::time::Duration::from_millis(500);
+        adapter.user_cache.lock().await.insert(
+            "U_KNOWN".into(),
+            ("Known".into(), tokio::time::Instant::now()),
+        );
+        let adapter = Arc::new(adapter);
+        let target = Arc::new(RecordingTarget {
+            reactions: Default::default(),
+            prompts: Default::default(),
+        });
+        let dispatcher = Arc::new(crate::dispatch::Dispatcher::with_idle_timeout(
+            target.clone(),
+            1,
+            100_000,
+            crate::dispatch::BatchGrouping::Thread,
+            crate::dispatch::PER_MESSAGE_CONSUMER_IDLE_TIMEOUT,
+        ));
+
+        // As the receive loop does: a place in the thread's order, then a task.
+        let mut order = crate::dispatch::ArrivalOrder::default();
+        for (user, ts, text) in [
+            ("U_HELD", "1700000000.000200", "first"),
+            ("U_KNOWN", "1700000000.000300", "second"),
+        ] {
+            let event = json!({
+                "type": "message",
+                "channel": "C1",
+                "user": user,
+                "text": text,
+                "ts": ts,
+                "thread_ts": "1700000000.000100",
+            });
+            let audit = slack_ingress_audit(&json!({ "payload": { "event": event.clone() } }));
+            let mut turn = order.next(arrival_key(&event));
+            let (adapter, dispatcher) = (adapter.clone(), dispatcher.clone());
+            tokio::spawn(async move {
+                turn.wait_for_previous().await;
+                handle_message(
+                    &event,
+                    &adapter,
+                    "xoxb-test",
+                    true,
+                    true,
+                    &HashSet::new(),
+                    &HashSet::new(),
+                    &SttConfig::default(),
+                    &ContextRecoveryConfig::default(),
+                    true,
+                    &dispatcher,
+                    audit,
+                )
+                .await;
+                drop(turn);
+            });
+        }
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while target.prompts.lock().unwrap().len() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dispatched only {:?}",
+                target.prompts.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let prompts = target.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert!(
+            prompts[0].contains("first") && prompts[0].contains(r#""sender_name":"U_HELD""#),
+            "{prompts:?}"
+        );
+        assert!(
+            prompts[1].contains("second") && prompts[1].contains(r#""sender_name":"Known""#),
+            "{prompts:?}"
         );
     }
 }

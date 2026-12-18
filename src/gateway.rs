@@ -870,7 +870,13 @@ pub async fn run_gateway_adapter(
                                         }
                                     }
 
-                                    let mut turn = arrival_order.next(format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id)));
+                                    let thread_id_str = event.channel.thread_id.as_deref().unwrap_or(&event.channel.id);
+                                    let mut turn = arrival_order.next(format!("{}:{}", event.platform, thread_id_str));
+                                    // Taken on receipt, so a `/reset` received after this message
+                                    // drops it; a message that gets a thread of its own cannot
+                                    // predate a reset of that thread.
+                                    let reset_epoch = (event.channel.channel_type != "supergroup" || event.channel.thread_id.is_some())
+                                        .then(|| dispatcher.reset_epoch(&event.platform, thread_id_str));
                                     tasks.spawn(async move {
                                         turn.wait_for_previous().await;
                                         // If supergroup with no thread_id, create a forum topic
@@ -911,6 +917,8 @@ pub async fn run_gateway_adapter(
                                             // TODO: implement gateway multibot detection
                                             other_bot_present: false,
                                             spool_id: None,
+                                            queued: None,
+                                            reset_epoch,
                                         };
                                         if let Err(e) = dispatcher
                                             .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1271,6 +1279,147 @@ mod tests {
             prompts.iter().all(|line| !line.starts_with("1 ")),
             "{prompts:?}"
         );
+        shutdown.send(true).unwrap();
+        stop_active(&pool).await;
+    }
+
+    // When a message is buffered during reset, a later immediate steer must
+    // not reach the new agent ahead of the buffered message.
+    async fn check_reset_delivery_order(during_reset: usize, steer: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_PROMPT_SLEEP", "1")],
+        ));
+        pool.get_or_create("telegram:A").await.unwrap();
+        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), steer, 1).await;
+        let start = hold_start_lock(&pool, "telegram:A").await;
+        let items = ["itemOne", "itemTwo", "itemThree", "itemFour"];
+        ws.feed(event_frame("1", "supergroup", Some("A"), "/reset"))
+            .await
+            .unwrap();
+        for (i, item) in items[..during_reset].iter().enumerate() {
+            ws.feed(event_frame(
+                &(i + 2).to_string(),
+                "supergroup",
+                Some("A"),
+                item,
+            ))
+            .await
+            .unwrap();
+        }
+        ws.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(start);
+        wait_for_log(dir.path(), "2 session/prompt").await;
+        let count = if during_reset == 2 {
+            send_event(&mut ws, "4", "supergroup", Some("A"), items[2]).await;
+            3
+        } else {
+            during_reset
+        };
+        let path = dir.path().join("prompts");
+        let deadline = std::time::Instant::now() + Duration::from_secs(12);
+        let mut order = Vec::new();
+        loop {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            order.clear();
+            for line in text.lines() {
+                for (idx, item) in items.iter().enumerate() {
+                    if line.contains(item) {
+                        assert!(line.starts_with("2 "), "unexpected agent: {line}");
+                        order.push(idx + 1);
+                    }
+                }
+            }
+            if order.len() >= count || std::time::Instant::now() > deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        shutdown.send(true).unwrap();
+        stop_active(&pool).await;
+        assert_eq!(order, (1..=count).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn reset_delivery_order_later_steer() {
+        check_reset_delivery_order(2, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn reset_delivery_order_four_in_one_flush() {
+        check_reset_delivery_order(4, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn reset_delivery_order_without_steer() {
+        check_reset_delivery_order(4, false).await;
+    }
+
+    /// Messages received before a `/reset` do not reach the session after it:
+    /// neither a steer that waited for stdin when the reset was accepted (A)
+    /// nor a message that still waited for its turn to submit (B). Only the
+    /// message received after the reset (C) reaches the new session, once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn messages_received_before_a_reset_do_not_reach_the_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_PROMPT_SLEEP", "1")],
+        ));
+        pool.get_or_create("telegram:A").await.unwrap();
+        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), true, 1).await;
+
+        send_event(&mut ws, "1", "supergroup", Some("A"), "old turn").await;
+        wait_for_log(dir.path(), "1 session/prompt").await;
+        let stdin = stdin_of(&pool, "telegram:A").await;
+        let held = stdin.lock().await;
+        send_event(&mut ws, "2", "supergroup", Some("A"), "steer A").await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            read_until(&mut ws, "unused", |frame| {
+                reply_in(frame, "A", "answer from 1")
+            }),
+        )
+        .await
+        .expect("the old turn was never answered");
+        send_event(&mut ws, "3", "supergroup", Some("A"), "message B").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        send_event(&mut ws, "4", "supergroup", Some("A"), "/reset").await;
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        drop(held);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            read_until(&mut ws, "unused", |frame| {
+                reply_in(frame, "A", "🔄 Session reset")
+            }),
+        )
+        .await
+        .expect("the reset never answered");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        send_event(&mut ws, "5", "supergroup", Some("A"), "message C").await;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            read_until(&mut ws, "unused", |frame| {
+                reply_in(frame, "A", "answer from 2")
+            }),
+        )
+        .await
+        .expect("message C was never answered");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let prompts = std::fs::read_to_string(dir.path().join("prompts")).unwrap_or_default();
+        let new_session: Vec<&str> = prompts
+            .lines()
+            .filter(|line| !line.starts_with("1 "))
+            .flat_map(|line| {
+                ["steer A", "message B", "message C"]
+                    .into_iter()
+                    .filter(move |text| line.contains(text))
+            })
+            .collect();
+        assert_eq!(new_session, ["message C"], "{prompts}");
         shutdown.send(true).unwrap();
         stop_active(&pool).await;
     }

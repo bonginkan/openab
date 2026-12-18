@@ -1038,6 +1038,8 @@ impl EventHandler for Handler {
                 estimated_tokens,
                 other_bot_present: other_bot_present_flag,
                 spool_id: None,
+                queued: None,
+                reset_epoch: None,
             };
             match dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1181,6 +1183,8 @@ impl EventHandler for Handler {
                         estimated_tokens: pm.estimated_tokens,
                         other_bot_present: pm.other_bot_present,
                         spool_id: Some(pm.id),
+                        queued: None,
+                        reset_epoch: None,
                     };
                     if let Err(e) = self
                         .dispatcher
