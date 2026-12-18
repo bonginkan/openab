@@ -507,6 +507,9 @@ impl SessionPool {
             let mut state = self.state.write().await;
             get_or_insert_gate(&mut state.creating, thread_id)
         };
+        // A broken connection this start found while it could not take the
+        // start lock; see below.
+        let mut broken: Option<Arc<Mutex<AcpConnection>>> = None;
         let (_create_guard, existing, saved_session_id) = loop {
             // A `/reset` accepted for the thread holds its later messages
             // until it is done, so they reach the session that follows it.
@@ -532,6 +535,21 @@ impl SessionPool {
             let Some(conn) = existing else {
                 break (create_guard, None, saved_session_id);
             };
+            if broken
+                .take()
+                .is_some_and(|broken| Arc::ptr_eq(&broken, &conn))
+            {
+                // Still the broken connection. The starts waiting for it only
+                // take it to find it unusable and never wait for the start
+                // lock while they hold it, so wait for it under the start
+                // lock and replace it. A turn still on it is waited for only
+                // so long, then this start waits again without the start lock.
+                match tokio::time::timeout(self.stop_timeout, Arc::clone(&conn).lock_owned()).await
+                {
+                    Ok(conn) => break (create_guard, Some(conn), saved_session_id),
+                    Err(_) => continue,
+                }
+            }
             match Arc::clone(&conn).try_lock_owned() {
                 Ok(conn) => break (create_guard, Some(conn), saved_session_id),
                 Err(_) => {
@@ -550,16 +568,49 @@ impl SessionPool {
                         .active
                         .get(thread_id)
                         .is_some_and(|active| Arc::ptr_eq(active, &conn));
-                    if current && held.alive() && !self.reset_holds.is_held(thread_id) {
+                    if !current || self.reset_holds.is_held(thread_id) {
+                        // Removed or replaced, or a reset is pending: check
+                        // again from the start.
+                        continue;
+                    }
+                    if held.alive() {
                         return Ok(());
                     }
-                    // Removed, replaced or unusable, or a reset is pending:
-                    // check again from the start.
+                    // Broken: replace it, keeping it so the other starts
+                    // waiting for it cannot pass it among themselves. The
+                    // start lock comes first in lock order, so only try it;
+                    // if another task has it, wait for the start lock alone
+                    // and take the connection under it.
+                    let Ok(create_guard) = create_gate.try_lock() else {
+                        broken = Some(conn);
+                        continue;
+                    };
+                    if self.reset_holds.is_held(thread_id) {
+                        continue;
+                    }
+                    stop_retired(&self.retired, thread_id, self.stop_timeout).await?;
+                    let (current, saved_session_id) = {
+                        let state = self.state.read().await;
+                        (
+                            state
+                                .active
+                                .get(thread_id)
+                                .is_some_and(|active| Arc::ptr_eq(active, &conn)),
+                            state.suspended.get(thread_id).cloned(),
+                        )
+                    };
+                    if !current {
+                        continue;
+                    }
+                    break (create_guard, Some(held), saved_session_id);
                 }
             }
         };
 
         let had_existing = existing.is_some();
+        let replaced = existing
+            .as_ref()
+            .map(|conn| Arc::clone(OwnedMutexGuard::mutex(conn)));
         let mut saved_session_id = saved_session_id;
         if let Some(mut conn) = existing {
             if conn.alive() {
@@ -619,16 +670,22 @@ impl SessionPool {
         let mut state = self.state.write().await;
 
         // Another task may have created a healthy connection while we were
-        // initializing this one.
+        // initializing this one. The broken connection this start stopped is
+        // replaced whoever holds it now: the starts waiting for it only take
+        // it to find it unusable.
         if let Some(existing) = state.active.get(thread_id).cloned() {
-            let Ok(existing) = existing.try_lock() else {
-                return Ok(());
-            };
-            if existing.alive() {
-                return Ok(());
+            if !replaced
+                .as_ref()
+                .is_some_and(|replaced| Arc::ptr_eq(replaced, &existing))
+            {
+                let Ok(existing) = existing.try_lock() else {
+                    return Ok(());
+                };
+                if existing.alive() {
+                    return Ok(());
+                }
             }
             warn!(thread_id, "stale connection, rebuilding");
-            drop(existing);
             if let Some(stale) = state.active.remove(thread_id) {
                 retire(&self.retired, thread_id, stale);
             }
@@ -819,6 +876,11 @@ impl SessionPool {
         thread_id: &str,
         content_blocks: &[crate::acp::ContentBlock],
     ) -> Result<()> {
+        // A message held for a reset waits for the session after it; one
+        // steered now would reach the agent being reset.
+        if self.reset_holds.is_held(thread_id) {
+            return Err(anyhow!("a reset is in progress for thread {thread_id}"));
+        }
         let (stdin, session_id, next_id, pending, supports_steering) = {
             let state = self.state.read().await;
             state
@@ -843,6 +905,20 @@ impl SessionPool {
         // between the check and the write while this waits for stdin.
         let write_result = stdin
             .write_line_if(&data, || async {
+                // A reset accepted, or the connection replaced, while this
+                // waited for the writer: the agent is not the thread's next.
+                let current = self
+                    .state
+                    .read()
+                    .await
+                    .cancel_handles
+                    .get(thread_id)
+                    .is_some_and(|handle| Arc::ptr_eq(&handle.0, &stdin));
+                if !current || self.reset_holds.is_held(thread_id) {
+                    return Err(anyhow!(
+                        "the session for thread {thread_id} is being reset or was replaced"
+                    ));
+                }
                 // The dispatcher keeps a turn "in flight" until its answer is posted,
                 // but the agent's turn ends when it answers the prompt. A steer sent
                 // after that has no turn to join: claude-agent-acp drops it and a
@@ -1205,6 +1281,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"%s"}}\n' "$id" "$sid"
       if [ "$FAKE_STALL_AFTER_NEW" = "$n" ]; then sleep 600; fi ;;
     session/prompt)
+      printf '%s %s\n' "$n" "$line" >> "$FAKE_DIR/prompts"
       if [ "$FAKE_PROMPT_END" = "disconnect" ]; then
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"unfinished buffered output"}}}}\n' "$sid"
         printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"%s","update":{"sessionUpdate":"agent_message_chunk","_meta":{"openai/codex-message-phase":"commentary"},"content":{"type":"text","text":"unsent commentary"}}}}\n' "$sid"
@@ -1437,6 +1514,61 @@ done
 
         assert!(steering.await.unwrap().is_err());
         conn.lock().await.prompt_done().await;
+    }
+
+    /// A steer that waits for the writer while a reset of the thread is
+    /// accepted, or while the thread's connection is replaced, is refused
+    /// although the old agent's turn is still open, so it does not reach the
+    /// agent being reset or replaced.
+    #[cfg(unix)]
+    async fn steer_waiting_for_stdin_is_refused_when_the_session_goes(reset: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_PROMPT_SLEEP", "2")],
+        ));
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let (_rx, _request_id) = conn
+            .lock()
+            .await
+            .session_prompt(vec![crate::acp::ContentBlock::Text { text: "hi".into() }])
+            .await
+            .unwrap();
+        let stdin = stdin_of(&pool, THREAD).await;
+        let held = stdin.lock().await;
+        let steering = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move {
+                let steer = vec![crate::acp::ContentBlock::Text {
+                    text: "late".into(),
+                }];
+                pool.steer_session(THREAD, &steer).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let _hold = if reset {
+            Some(pool.hold_for_reset(THREAD))
+        } else {
+            pool.state.write().await.cancel_handles.remove(THREAD);
+            None
+        };
+        drop(held);
+        assert!(steering.await.unwrap().is_err());
+        conn.lock().await.stop().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_waiting_for_stdin_when_a_reset_is_accepted_is_refused() {
+        steer_waiting_for_stdin_is_refused_when_the_session_goes(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steer_waiting_for_stdin_when_the_connection_is_replaced_is_refused() {
+        steer_waiting_for_stdin_is_refused_when_the_session_goes(false).await;
     }
 
     #[cfg(unix)]
@@ -1838,7 +1970,7 @@ done
 
     /// Waits until the fake agents' log has `line`.
     #[cfg(unix)]
-    async fn wait_for_log(dir: &std::path::Path, line: &str) {
+    pub(crate) async fn wait_for_log(dir: &std::path::Path, line: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !agent_log(dir).iter().any(|l| l == line) {
             assert!(
@@ -2220,6 +2352,97 @@ done
     #[tokio::test]
     async fn three_waiting_starts_each_get_through() {
         waiting_starts_each_get_through(3).await;
+    }
+
+    /// `waiters` starts wait for the connection a turn holds when its agent
+    /// becomes unusable: it disconnects, or a write to its stdin is cut off
+    /// mid-line. On a single-threaded runtime, every waiter must get through
+    /// and exactly one replacement agent must start.
+    #[cfg(unix)]
+    async fn waiting_starts_replace_a_broken_connection_once(waiters: usize, disconnect: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let env: &[(&str, &str)] = if disconnect {
+            &[("FAKE_LOAD", "ok")]
+        } else {
+            &[("FAKE_LOAD", "ok"), ("FAKE_STALL_AFTER_NEW", "1")]
+        };
+        let pool = Arc::new(fake_pool(dir.path(), env));
+        if !disconnect {
+            pool.state.write().await.suspended.clear();
+        }
+        pool.get_or_create(THREAD).await.unwrap();
+        let conn = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let mut turn = conn.lock().await;
+        let fires: Vec<_> = (0..waiters)
+            .map(|_| {
+                let pool = Arc::clone(&pool);
+                tokio::spawn(async move {
+                    pool.get_or_create(THREAD).await.unwrap();
+                    prompt_once(&pool).await;
+                })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        if disconnect {
+            kill_group(dir.path(), "pid-1");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while turn.alive() {
+                assert!(std::time::Instant::now() < deadline, "agent 1 never went");
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        } else {
+            turn.cancel_handle()
+                .set_write_timeout(std::time::Duration::from_millis(300));
+            let prompt = vec![crate::acp::ContentBlock::Text {
+                text: "x".repeat(1 << 20),
+            }];
+            turn.session_prompt(prompt)
+                .await
+                .expect_err("the prompt write stalls");
+            assert!(!turn.alive());
+        }
+        drop(turn);
+
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            for fire in fires {
+                fire.await.unwrap();
+            }
+        })
+        .await
+        .expect("a waiting start never got through");
+        let spawns = std::fs::read_to_string(dir.path().join("spawns")).unwrap();
+        assert_eq!(spawns.trim(), "2");
+        let prompts = agent_log(dir.path())
+            .iter()
+            .filter(|line| *line == "2 session/prompt")
+            .count();
+        assert_eq!(prompts, waiters);
+        stop_active(&pool).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_waiting_starts_replace_a_disconnected_agent_once() {
+        waiting_starts_replace_a_broken_connection_once(2, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn three_waiting_starts_replace_a_disconnected_agent_once() {
+        waiting_starts_replace_a_broken_connection_once(3, true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_waiting_starts_replace_an_agent_cut_off_mid_write_once() {
+        waiting_starts_replace_a_broken_connection_once(2, false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn three_waiting_starts_replace_an_agent_cut_off_mid_write_once() {
+        waiting_starts_replace_a_broken_connection_once(3, false).await;
     }
 
     /// A reset whose session/cancel cannot be written by the deadline fails

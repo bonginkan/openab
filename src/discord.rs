@@ -1476,8 +1476,12 @@ impl Handler {
                 let response = CreateInteractionResponse::Defer(
                     CreateInteractionResponseMessage::new().ephemeral(true),
                 );
-                if let Err(e) = cmd.create_response(&ctx.http, response).await {
-                    tracing::error!(error = %e, "failed to defer the /reset response");
+                match cmd.create_response(&ctx.http, response).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to defer the /reset response");
+                        false
+                    }
                 }
             },
             |msg| async move {
@@ -1931,6 +1935,10 @@ impl Handler {
 
 // --- Discord-specific helpers ---
 
+/// How long `/reset` waits for its first response to go out. Discord wants
+/// it within 3 s of the interaction.
+const RESET_DEFER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
 /// `/reset` for `session_key`, answered in two steps: `defer` first, before
 /// anything that can wait, then `reply` with the outcome. Discord wants the
 /// first response within 3 s, and a reset can wait for a start in progress,
@@ -1938,7 +1946,12 @@ impl Handler {
 /// does not reach. The thread's later messages are held from the start
 /// until the reset is done, so none reaches the session being reset.
 /// `cancel_buffered` discards the thread's buffered messages and returns
-/// how many.
+/// how many. `defer` returns whether the first response went out.
+///
+/// The defer gets `RESET_DEFER_TIMEOUT`, and the reset runs whatever its
+/// outcome. A failed defer leaves no response to edit, so the outcome is
+/// only logged; one that timed out may still have reached Discord, so the
+/// reply is tried and a failure to post it is the reply's to log.
 async fn reset_with_deferred_reply<C, D, DF, R, RF>(
     pool: &crate::acp::SessionPool,
     session_key: &str,
@@ -1948,13 +1961,16 @@ async fn reset_with_deferred_reply<C, D, DF, R, RF>(
 ) where
     C: FnOnce() -> usize,
     D: FnOnce() -> DF,
-    DF: std::future::Future<Output = ()>,
+    DF: std::future::Future<Output = bool>,
     R: FnOnce(String) -> RF,
     RF: std::future::Future<Output = ()>,
 {
     let hold = pool.hold_for_reset(session_key);
     let dropped = cancel_buffered();
-    defer().await;
+    let deferred = tokio::time::timeout(RESET_DEFER_TIMEOUT, defer()).await;
+    if deferred.is_err() {
+        warn!(session_key, "the /reset defer timed out");
+    }
     let result = pool.reset_session(session_key).await;
     drop(hold);
     let msg = match result {
@@ -1973,6 +1989,10 @@ async fn reset_with_deferred_reply<C, D, DF, R, RF>(
             }
         },
     };
+    if matches!(deferred, Ok(false)) {
+        warn!(session_key, outcome = %msg, "/reset outcome not posted: the defer failed");
+        return;
+    }
     reply(msg).await;
 }
 
@@ -2990,7 +3010,8 @@ mod tests {
                 events
                     .lock()
                     .unwrap()
-                    .push(("defer".to_string(), began.elapsed()))
+                    .push(("defer".to_string(), began.elapsed()));
+                true
             },
             |msg| async { events.lock().unwrap().push((msg, began.elapsed())) },
         )
@@ -3007,6 +3028,75 @@ mod tests {
         );
         assert!(events[1].1 >= std::time::Duration::from_millis(500));
         starting.abort();
+    }
+
+    /// A defer that never returns does not hold the thread: the reset still
+    /// runs within a bounded time and releases its hold, and the next message
+    /// reaches the new session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_goes_on_when_the_defer_never_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::acp::pool::tests::fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok")],
+        ));
+        let key = "discord:thread";
+        pool.get_or_create(key).await.unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            reset_with_deferred_reply(&pool, key, || 0, std::future::pending::<bool>, |_| async {}),
+        )
+        .await
+        .expect("the reset waited for the defer without end");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            pool.get_or_create(key).await.unwrap();
+            crate::acp::pool::tests::prompt_once(&pool).await;
+        })
+        .await
+        .expect("the next message never went on");
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.lines().any(|line| line == "2 session/prompt"), "{log}");
+        crate::acp::pool::tests::stop_active(&pool).await;
+    }
+
+    /// A defer that fails does not stop the reset: it runs and releases its
+    /// hold, and its outcome, with no response to edit, is not posted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_goes_on_when_the_defer_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::acp::pool::tests::fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok")],
+        ));
+        let key = "discord:thread";
+        pool.get_or_create(key).await.unwrap();
+
+        let replied = std::sync::atomic::AtomicBool::new(false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reset_with_deferred_reply(
+                &pool,
+                key,
+                || 0,
+                || async { false },
+                |_| async { replied.store(true, std::sync::atomic::Ordering::SeqCst) },
+            ),
+        )
+        .await
+        .expect("the reset never finished");
+        assert!(!replied.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            pool.get_or_create(key).await.unwrap();
+            crate::acp::pool::tests::prompt_once(&pool).await;
+        })
+        .await
+        .expect("the next message never went on");
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.lines().any(|line| line == "2 session/prompt"), "{log}");
+        crate::acp::pool::tests::stop_active(&pool).await;
     }
 
     /// A message for the thread that arrives while the `/reset` response is
@@ -3035,7 +3125,10 @@ mod tests {
             &pool,
             key,
             || 0,
-            || tokio::time::sleep(std::time::Duration::from_millis(300)),
+            || async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                true
+            },
             |msg| async move { assert!(msg.starts_with("🔄 Session reset."), "{msg}") },
         );
         tokio::time::timeout(std::time::Duration::from_secs(15), async {
