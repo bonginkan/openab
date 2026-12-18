@@ -1026,6 +1026,50 @@ pub fn estimate_tokens(prompt: &str, extra_blocks: &[ContentBlock]) -> usize {
     text_tokens + block_tokens
 }
 
+/// Keeps the messages of a thread in the order they were received while each
+/// one is handled in its own task (I3). The receive loop calls [`Self::next`]
+/// for every message before spawning its task; the task waits on the returned
+/// [`ArrivalTurn`] before it submits, so it reaches the dispatcher after the
+/// message received before it. Messages for other threads do not wait.
+#[derive(Default)]
+pub struct ArrivalOrder {
+    last: HashMap<String, tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl ArrivalOrder {
+    /// Takes the next place in `key`'s order.
+    pub fn next(&mut self, key: String) -> ArrivalTurn {
+        self.last.retain(|_, done| {
+            matches!(
+                done.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        });
+        let (done, done_rx) = tokio::sync::oneshot::channel();
+        ArrivalTurn {
+            previous: self.last.insert(key, done_rx),
+            _done: done,
+        }
+    }
+}
+
+/// A message's place in its thread's order. Dropping it lets the next message
+/// of the thread go on.
+pub struct ArrivalTurn {
+    previous: Option<tokio::sync::oneshot::Receiver<()>>,
+    _done: tokio::sync::oneshot::Sender<()>,
+}
+
+impl ArrivalTurn {
+    /// Waits until the message received before this one in the thread has
+    /// been handled.
+    pub async fn wait_for_previous(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            let _ = previous.await;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1033,6 +1077,41 @@ pub fn estimate_tokens(prompt: &str, extra_blocks: &[ContentBlock]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On one worker the task spawned last runs first; the turns put the
+    /// messages of a thread back in the order they were received, and a
+    /// message of another thread does not wait for them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn arrival_order_keeps_each_thread_in_order() {
+        let mut order = ArrivalOrder::default();
+        let handled = Arc::new(Mutex::new(Vec::new()));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut release_rx = Some(release_rx);
+        let mut tasks = tokio::task::JoinSet::new();
+        for (thread, n) in [("a", 1), ("a", 2), ("b", 1), ("a", 3)] {
+            let mut turn = order.next(thread.to_string());
+            let handled = Arc::clone(&handled);
+            let hold = if (thread, n) == ("a", 1) {
+                release_rx.take()
+            } else {
+                None
+            };
+            tasks.spawn(async move {
+                turn.wait_for_previous().await;
+                if let Some(hold) = hold {
+                    let _ = hold.await;
+                }
+                handled.lock().unwrap().push(format!("{thread}{n}"));
+            });
+        }
+        while handled.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*handled.lock().unwrap(), ["b1"]);
+        release_tx.send(()).unwrap();
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(*handled.lock().unwrap(), ["b1", "a1", "a2", "a3"]);
+    }
 
     #[test]
     fn estimate_tokens_empty() {

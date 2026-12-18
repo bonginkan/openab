@@ -644,6 +644,7 @@ pub async fn run_slack_adapter(
         std::time::Duration::from_secs(bot_turn_window_secs),
     )));
     let mut seen_events: HashMap<String, std::time::Instant> = HashMap::new();
+    let mut arrival_order = crate::dispatch::ArrivalOrder::default();
 
     loop {
         // Check for shutdown before (re)connecting
@@ -756,7 +757,9 @@ pub async fn run_slack_adapter(
                                                 let stt_config = stt_config.clone();
                                                 let context_recovery = context_recovery.clone();
                                                 let dispatcher = dispatcher.clone();
+                                                let mut turn = arrival_order.next(arrival_key(&event));
                                                 tokio::spawn(async move {
+                                                    turn.wait_for_previous().await;
                                                     handle_message(
                                                         &event,
                                                         &adapter,
@@ -772,6 +775,7 @@ pub async fn run_slack_adapter(
                                                         audit,
                                                     )
                                                     .await;
+                                                    drop(turn);
                                                 });
                                             }
                                             "message" => {
@@ -1022,7 +1026,9 @@ pub async fn run_slack_adapter(
                                                 let stt_config = stt_config.clone();
                                                 let context_recovery = context_recovery.clone();
                                                 let dispatcher = dispatcher.clone();
+                                                let mut turn = arrival_order.next(arrival_key(&event));
                                                 tokio::spawn(async move {
+                                                    turn.wait_for_previous().await;
                                                     handle_message(
                                                         &event,
                                                         &adapter,
@@ -1038,6 +1044,7 @@ pub async fn run_slack_adapter(
                                                         audit,
                                                     )
                                                     .await;
+                                                    drop(turn);
                                                 });
                                             }
                                             _ => audit.finish(IngressDecision::UnsupportedEvent),
@@ -1681,6 +1688,17 @@ async fn get_socket_mode_url(app_token: &str) -> Result<String> {
         .as_str()
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("no url in apps.connections.open response"))
+}
+
+/// The thread a message event belongs to, for keeping its messages in order:
+/// the thread it was posted in, or the thread it starts.
+fn arrival_key(event: &serde_json::Value) -> String {
+    let channel = event["channel"].as_str().unwrap_or("");
+    let thread = event["thread_ts"]
+        .as_str()
+        .or_else(|| event["ts"].as_str())
+        .unwrap_or("");
+    format!("{channel}:{thread}")
 }
 
 #[allow(clippy::too_many_arguments)]

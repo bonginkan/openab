@@ -612,6 +612,7 @@ pub async fn run_gateway_adapter(
         ));
         let slash_ws_tx = ws_tx.clone(); // for fire-and-forget slash command responses
         let mut tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
+        let mut arrival_order = crate::dispatch::ArrivalOrder::default();
 
         loop {
             tokio::select! {
@@ -869,7 +870,9 @@ pub async fn run_gateway_adapter(
                                         }
                                     }
 
+                                    let mut turn = arrival_order.next(format!("{}:{}", event.platform, event.channel.thread_id.as_deref().unwrap_or(&event.channel.id)));
                                     tasks.spawn(async move {
+                                        turn.wait_for_previous().await;
                                         // If supergroup with no thread_id, create a forum topic
                                         let thread_channel = if event.channel.channel_type == "supergroup"
                                             && channel.thread_id.is_none()
@@ -915,6 +918,7 @@ pub async fn run_gateway_adapter(
                                         {
                                             error!("gateway dispatcher submit error: {e}");
                                         }
+                                        drop(turn);
                                     });
                                 }
                                 Err(e) => warn!("invalid gateway event: {e}"),
@@ -969,6 +973,7 @@ mod tests {
         pool: Arc<crate::acp::SessionPool>,
         dir: &std::path::Path,
         immediate_steer: bool,
+        max_buffered_messages: usize,
     ) -> (ServerWs, tokio::sync::watch::Sender<bool>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let router = Arc::new(AdapterRouter::new(
@@ -983,7 +988,7 @@ mod tests {
         let dispatcher = Arc::new(
             crate::dispatch::Dispatcher::with_idle_timeout(
                 router.clone(),
-                10,
+                max_buffered_messages,
                 100_000,
                 crate::dispatch::BatchGrouping::Thread,
                 Duration::from_secs(60),
@@ -1017,6 +1022,12 @@ mod tests {
         thread_id: Option<&str>,
         text: &str,
     ) {
+        ws.send(event_frame(id, channel_type, thread_id, text))
+            .await
+            .unwrap();
+    }
+
+    fn event_frame(id: &str, channel_type: &str, thread_id: Option<&str>, text: &str) -> Message {
         let event = serde_json::json!({
             "schema": "openab.gateway.event.v1",
             "event_id": id,
@@ -1028,7 +1039,7 @@ mod tests {
             "mentions": [],
             "message_id": id,
         });
-        ws.send(Message::Text(event.to_string())).await.unwrap();
+        Message::Text(event.to_string())
     }
 
     /// Reads what the adapter sends until `wanted` matches, answering
@@ -1076,7 +1087,7 @@ mod tests {
         let pool = Arc::new(pool);
         pool.get_or_create("telegram:A").await.unwrap();
         let start = hold_start_lock(&pool, "telegram:A").await;
-        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), false).await;
+        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), false, 10).await;
 
         send_event(&mut ws, "1", "supergroup", Some("A"), "/reset").await;
         send_event(&mut ws, "2", "supergroup", None, "hello from B").await;
@@ -1113,7 +1124,7 @@ mod tests {
         // when the message arrives.
         let stdin = stdin_of(&pool, "telegram:A").await;
         let cancel = stdin.lock().await;
-        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), false).await;
+        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), false, 10).await;
 
         send_event(&mut ws, "1", "supergroup", Some("A"), "/reset").await;
         send_event(&mut ws, "2", "supergroup", Some("A"), "hello again").await;
@@ -1146,7 +1157,7 @@ mod tests {
             &[("FAKE_LOAD", "ok"), ("FAKE_PROMPT_SLEEP", "2")],
         ));
         pool.get_or_create("telegram:A").await.unwrap();
-        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), true).await;
+        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), true, 10).await;
 
         send_event(&mut ws, "1", "supergroup", Some("A"), "old turn").await;
         wait_for_log(dir.path(), "1 session/prompt").await;
@@ -1185,6 +1196,80 @@ mod tests {
             !all.lines()
                 .any(|line| line.starts_with("1 ") && line.contains("after reset")),
             "{all}"
+        );
+        shutdown.send(true).unwrap();
+        stop_active(&pool).await;
+    }
+
+    /// Two messages for a thread that arrive right behind its `/reset`, all
+    /// three in one write, while the reset waits for a start, reach the new
+    /// session in the order they arrived, once each, on a runtime with one worker, where the
+    /// task spawned last runs first. Another thread is answered meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn back_to_back_messages_during_a_reset_keep_their_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]));
+        pool.get_or_create("telegram:A").await.unwrap();
+        let (mut ws, shutdown) = connect(Arc::clone(&pool), dir.path(), true, 1).await;
+
+        let start = hold_start_lock(&pool, "telegram:A").await;
+        ws.feed(event_frame("1", "supergroup", Some("A"), "/reset"))
+            .await
+            .unwrap();
+        ws.feed(event_frame(
+            "2",
+            "supergroup",
+            Some("A"),
+            "first after reset",
+        ))
+        .await
+        .unwrap();
+        ws.feed(event_frame(
+            "3",
+            "supergroup",
+            Some("A"),
+            "second after reset",
+        ))
+        .await
+        .unwrap();
+        ws.flush().await.unwrap();
+        send_event(&mut ws, "4", "supergroup", Some("B"), "hello from B").await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_until(&mut ws, "unused", |frame| {
+                reply_in(frame, "B", "answer from ")
+            }),
+        )
+        .await
+        .expect("thread B was not answered during the reset of thread A");
+        drop(start);
+
+        let after_reset = || {
+            std::fs::read_to_string(dir.path().join("prompts"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("after reset"))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while after_reset().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the new session got {:?}",
+                after_reset()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let prompts = after_reset();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert!(prompts[0].contains("first after reset"), "{prompts:?}");
+        assert!(!prompts[0].contains("second after reset"), "{prompts:?}");
+        assert!(prompts[1].contains("second after reset"), "{prompts:?}");
+        assert!(
+            prompts.iter().all(|line| !line.starts_with("1 ")),
+            "{prompts:?}"
         );
         shutdown.send(true).unwrap();
         stop_active(&pool).await;
