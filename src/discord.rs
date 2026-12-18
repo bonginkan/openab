@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use serenity::builder::{
     CreateActionRow, CreateAttachment, CreateButton, CreateCommand, CreateCommandOption,
     CreateInteractionResponse, CreateInteractionResponseFollowup, CreateInteractionResponseMessage,
-    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, CreateThread, EditMessage,
-    GetMessages,
+    CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, CreateThread,
+    EditInteractionResponse, EditMessage, GetMessages,
 };
 use serenity::http::Http;
 use serenity::model::application::ButtonStyle;
@@ -1038,6 +1038,8 @@ impl EventHandler for Handler {
                 estimated_tokens,
                 other_bot_present: other_bot_present_flag,
                 spool_id: None,
+                queued: None,
+                reset_epoch: None,
             };
             match dispatcher
                 .submit(thread_key, thread_channel, adapter, buf_msg)
@@ -1181,6 +1183,8 @@ impl EventHandler for Handler {
                         estimated_tokens: pm.estimated_tokens,
                         other_bot_present: pm.other_bot_present,
                         spool_id: Some(pm.id),
+                        queued: None,
+                        reset_epoch: None,
                     };
                     if let Err(e) = self
                         .dispatcher
@@ -1464,34 +1468,34 @@ impl Handler {
         // /reset clears every lane's buffer in this thread and tears down the shared
         // ACP session — the next message in the thread starts a fresh conversation.
         let session_key = format!("discord:{}", cmd.channel_id.get());
-        let dropped = self
-            .dispatcher
-            .cancel_buffered_thread("discord", &cmd.channel_id.get().to_string());
 
-        let result = self.router.pool().reset_session(&session_key).await;
-
-        let msg = match result {
-            Ok(()) if dropped > 0 => {
-                format!("🔄 Session reset. Dropped {dropped} buffered message(s). Start a new conversation!")
-            }
-            Ok(()) => "🔄 Session reset. Start a new conversation!".to_string(),
-            Err(_) if dropped > 0 => {
-                format!("🔄 Dropped {dropped} buffered message(s). No active session to reset.")
-            }
-            Err(_) => {
-                "⚠️ No active session to reset. Start a conversation first by @mentioning the bot."
-                    .to_string()
-            }
-        };
-
-        let response = CreateInteractionResponse::Message(
-            CreateInteractionResponseMessage::new()
-                .content(msg)
-                .ephemeral(true),
-        );
-        if let Err(e) = cmd.create_response(&ctx.http, response).await {
-            tracing::error!(error = %e, "failed to respond to /reset command");
-        }
+        reset_with_deferred_reply(
+            self.router.pool(),
+            &session_key,
+            || {
+                self.dispatcher
+                    .cancel_buffered_thread("discord", &cmd.channel_id.get().to_string())
+            },
+            || async move {
+                let response = CreateInteractionResponse::Defer(
+                    CreateInteractionResponseMessage::new().ephemeral(true),
+                );
+                match cmd.create_response(&ctx.http, response).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::error!(error = %e, "failed to defer the /reset response");
+                        false
+                    }
+                }
+            },
+            |msg| async move {
+                let response = EditInteractionResponse::new().content(msg);
+                if let Err(e) = cmd.edit_response(&ctx.http, response).await {
+                    tracing::error!(error = %e, "failed to respond to /reset command");
+                }
+            },
+        )
+        .await;
     }
 
     async fn handle_remind_command(
@@ -1934,6 +1938,67 @@ impl Handler {
 }
 
 // --- Discord-specific helpers ---
+
+/// How long `/reset` waits for its first response to go out. Discord wants
+/// it within 3 s of the interaction.
+const RESET_DEFER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// `/reset` for `session_key`, answered in two steps: `defer` first, before
+/// anything that can wait, then `reply` with the outcome. Discord wants the
+/// first response within 3 s, and a reset can wait for a start in progress,
+/// such as one a cron job began, which aborting the dispatcher's consumers
+/// does not reach. The thread's later messages are held from the start
+/// until the reset is done, so none reaches the session being reset.
+/// `cancel_buffered` discards the thread's buffered messages and returns
+/// how many. `defer` returns whether the first response went out.
+///
+/// The defer gets `RESET_DEFER_TIMEOUT`, and the reset runs whatever its
+/// outcome. A failed defer leaves no response to edit, so the outcome is
+/// only logged; one that timed out may still have reached Discord, so the
+/// reply is tried and a failure to post it is the reply's to log.
+async fn reset_with_deferred_reply<C, D, DF, R, RF>(
+    pool: &crate::acp::SessionPool,
+    session_key: &str,
+    cancel_buffered: C,
+    defer: D,
+    reply: R,
+) where
+    C: FnOnce() -> usize,
+    D: FnOnce() -> DF,
+    DF: std::future::Future<Output = bool>,
+    R: FnOnce(String) -> RF,
+    RF: std::future::Future<Output = ()>,
+{
+    let hold = pool.hold_for_reset(session_key);
+    let dropped = cancel_buffered();
+    let deferred = tokio::time::timeout(RESET_DEFER_TIMEOUT, defer()).await;
+    if deferred.is_err() {
+        warn!(session_key, "the /reset defer timed out");
+    }
+    let result = pool.reset_session(session_key).await;
+    drop(hold);
+    let msg = match result {
+        Ok(()) if dropped > 0 => {
+            format!("🔄 Session reset. Dropped {dropped} buffered message(s). Start a new conversation!")
+        }
+        Ok(()) => "🔄 Session reset. Start a new conversation!".to_string(),
+        Err(e) => match e.downcast_ref::<crate::acp::pool::ResetTimeout>() {
+            Some(timeout) => timeout.reply(dropped),
+            None if dropped > 0 => {
+                format!("🔄 Dropped {dropped} buffered message(s). No active session to reset.")
+            }
+            None => {
+                "⚠️ No active session to reset. Start a conversation first by @mentioning the bot."
+                    .to_string()
+            }
+        },
+    };
+    if matches!(deferred, Ok(false)) {
+        warn!(session_key, outcome = %msg, "/reset outcome not posted: the defer failed");
+        return;
+    }
+    reply(msg).await;
+}
 
 fn discord_msg_ref(msg: &Message) -> MessageRef {
     MessageRef {
@@ -2908,6 +2973,179 @@ mod tests {
     use crate::bot_turns::{
         TurnResult, BOT_TURN_LIMIT_WARNING_PREFIX, DEFAULT_WINDOW, HARD_BOT_TURN_LIMIT,
     };
+
+    // --- /reset tests ---
+
+    /// The first `/reset` response goes out at once even when the reset waits
+    /// for a start that aborting the dispatcher's consumers does not reach
+    /// (one a cron job began, here stuck in `initialize`). The outcome
+    /// follows, and a reset that timed out is reported as such.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_reply_is_deferred_before_waiting_for_a_cron_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = crate::acp::pool::tests::fake_pool(dir.path(), &[("FAKE_STALL_INIT", "1")]);
+        pool.set_reset_timeout(std::time::Duration::from_millis(500));
+        let pool = Arc::new(pool);
+        let key = "discord:thread";
+        let starting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get_or_create(key).await })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_to_string(dir.path().join("log"))
+            .unwrap_or_default()
+            .contains("1 initialize")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent 1 never started"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let began = std::time::Instant::now();
+        let events = std::sync::Mutex::new(Vec::new());
+        reset_with_deferred_reply(
+            &pool,
+            key,
+            || 0,
+            || async {
+                events
+                    .lock()
+                    .unwrap()
+                    .push(("defer".to_string(), began.elapsed()));
+                true
+            },
+            |msg| async { events.lock().unwrap().push((msg, began.elapsed())) },
+        )
+        .await;
+
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].0, "defer");
+        assert!(events[0].1 < std::time::Duration::from_secs(1));
+        assert!(
+            events[1].0.starts_with("⏳ Session not reset:"),
+            "{}",
+            events[1].0
+        );
+        assert!(events[1].1 >= std::time::Duration::from_millis(500));
+        starting.abort();
+    }
+
+    /// A defer that never returns does not hold the thread: the reset still
+    /// runs within a bounded time and releases its hold, and the next message
+    /// reaches the new session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_goes_on_when_the_defer_never_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::acp::pool::tests::fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok")],
+        ));
+        let key = "discord:thread";
+        pool.get_or_create(key).await.unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            reset_with_deferred_reply(&pool, key, || 0, std::future::pending::<bool>, |_| async {}),
+        )
+        .await
+        .expect("the reset waited for the defer without end");
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            pool.get_or_create(key).await.unwrap();
+            crate::acp::pool::tests::prompt_once(&pool).await;
+        })
+        .await
+        .expect("the next message never went on");
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.lines().any(|line| line == "2 session/prompt"), "{log}");
+        crate::acp::pool::tests::stop_active(&pool).await;
+    }
+
+    /// A defer that fails does not stop the reset: it runs and releases its
+    /// hold, and its outcome, with no response to edit, is not posted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_goes_on_when_the_defer_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::acp::pool::tests::fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok")],
+        ));
+        let key = "discord:thread";
+        pool.get_or_create(key).await.unwrap();
+
+        let replied = std::sync::atomic::AtomicBool::new(false);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reset_with_deferred_reply(
+                &pool,
+                key,
+                || 0,
+                || async { false },
+                |_| async { replied.store(true, std::sync::atomic::Ordering::SeqCst) },
+            ),
+        )
+        .await
+        .expect("the reset never finished");
+        assert!(!replied.load(std::sync::atomic::Ordering::SeqCst));
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            pool.get_or_create(key).await.unwrap();
+            crate::acp::pool::tests::prompt_once(&pool).await;
+        })
+        .await
+        .expect("the next message never went on");
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.lines().any(|line| line == "2 session/prompt"), "{log}");
+        crate::acp::pool::tests::stop_active(&pool).await;
+    }
+
+    /// A message for the thread that arrives while the `/reset` response is
+    /// still being deferred waits for the reset and reaches the new session,
+    /// not the agent being reset.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn message_during_a_deferred_reset_reaches_the_next_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(crate::acp::pool::tests::fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok")],
+        ));
+        let key = "discord:thread";
+        pool.get_or_create(key).await.unwrap();
+
+        let message = {
+            let pool = Arc::clone(&pool);
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                pool.get_or_create(key).await.unwrap();
+                crate::acp::pool::tests::prompt_once(&pool).await;
+            }
+        };
+        let reset = reset_with_deferred_reply(
+            &pool,
+            key,
+            || 0,
+            || async {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                true
+            },
+            |msg| async move { assert!(msg.starts_with("🔄 Session reset."), "{msg}") },
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(reset, message)
+        })
+        .await
+        .expect("the reset or the message never finished");
+
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(!log.lines().any(|line| line == "1 session/prompt"), "{log}");
+        assert!(log.lines().any(|line| line == "2 session/prompt"), "{log}");
+        crate::acp::pool::tests::stop_active(&pool).await;
+    }
 
     // --- resolve_mentions tests ---
 
