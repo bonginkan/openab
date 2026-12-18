@@ -132,8 +132,6 @@ pub struct AcpConnection {
     spawned_at: Instant,
     /// Set once `stop` confirmed that the agent and its descendants exited.
     stopped: bool,
-    /// How long `stop` may take to confirm the exit.
-    stop_timeout: std::time::Duration,
     /// Job Object the agent was created in, so every process it starts
     /// belongs to it; closing it ends them.
     #[cfg(windows)]
@@ -728,7 +726,6 @@ impl AcpConnection {
             session_reset: false,
             spawned_at,
             stopped: false,
-            stop_timeout: STOP_TIMEOUT,
             #[cfg(windows)]
             _job: job,
             _reader_handle: reader_handle,
@@ -1028,19 +1025,23 @@ impl AcpConnection {
     /// means the exit was not confirmed and no replacement should be started.
     /// Once the exit was confirmed, further calls return at once.
     pub(crate) async fn stop(&mut self) -> Result<()> {
-        self.stop_within(self.stop_timeout).await
-    }
-
-    #[cfg(all(test, unix))]
-    pub(crate) fn set_stop_timeout(&mut self, bound: std::time::Duration) {
-        self.stop_timeout = bound;
+        self.stop_within(STOP_TIMEOUT).await
     }
 
     pub(crate) async fn stop_within(&mut self, bound: std::time::Duration) -> Result<()> {
+        self.stop_by(Instant::now() + bound, bound).await
+    }
+
+    /// [`Self::stop_within`] for a deadline that started earlier: `bound` is
+    /// the whole allowance the deadline was set from, for the error message.
+    pub(crate) async fn stop_by(
+        &mut self,
+        deadline: Instant,
+        bound: std::time::Duration,
+    ) -> Result<()> {
         if self.stopped {
             return Ok(());
         }
-        let deadline = Instant::now() + bound;
         match tokio::time::timeout_at(deadline, self.terminate_and_wait(deadline)).await {
             Ok(Ok(())) => {
                 // Confirmed gone: Drop must not signal an id that may be reused.
@@ -1049,9 +1050,7 @@ impl AcpConnection {
                 Ok(())
             }
             Ok(Err(e)) => Err(anyhow!("the old agent could not be stopped: {e}")),
-            Err(_) => Err(anyhow!(
-                "the old agent could not be stopped: still running after {bound:?}"
-            )),
+            Err(_) => Err(not_stopped_in_time(bound)),
         }
     }
 
@@ -1177,8 +1176,13 @@ impl AcpConnection {
 #[cfg(unix)]
 const KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Upper bound for stopping an agent and confirming that it exited.
-const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const EXIT_POLL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The error for an agent whose exit was not confirmed within `bound`.
+pub(crate) fn not_stopped_in_time(bound: std::time::Duration) -> anyhow::Error {
+    anyhow!("the old agent could not be stopped: still running after {bound:?}")
+}
 
 /// Whether any process (zombies included) is left in process group `pgid`.
 /// Only ESRCH means the group is gone. EPERM means a member exists that may
@@ -1222,6 +1226,31 @@ fn job_not_empty_error(active: u32, taskkill_failure: Option<&str>) -> anyhow::E
     match taskkill_failure {
         Some(failure) => anyhow!("{active} process(es) still in the agent's job ({failure})"),
         None => anyhow!("{active} process(es) still in the agent's job"),
+    }
+}
+
+/// End a process that could not be started properly, after `err`. `kill` is
+/// the result of killing it; only if that worked is `wait`, its exit, awaited,
+/// and for at most `bound`. Returns `err`, with a failed kill or an exit not
+/// seen in time added to it. It is never a [`RequestTimeout`], so the start is
+/// not retried next to a process that may still be running.
+#[cfg(any(windows, test))]
+async fn discard_started_process<W, T>(
+    err: anyhow::Error,
+    kill: std::io::Result<()>,
+    wait: W,
+    bound: std::time::Duration,
+) -> anyhow::Error
+where
+    W: std::future::Future<Output = std::io::Result<T>>,
+{
+    if let Err(kill_err) = kill {
+        return anyhow!("{err}; the agent could not be killed: {kill_err}");
+    }
+    match tokio::time::timeout(bound, wait).await {
+        Ok(Ok(_)) => err,
+        Ok(Err(wait_err)) => anyhow!("{err}; waiting for the killed agent failed: {wait_err}"),
+        Err(_) => anyhow!("{err}; the killed agent did not exit within {bound:?}"),
     }
 }
 
@@ -1280,9 +1309,8 @@ mod job_object {
             Err(e) => {
                 // The job, if any, is dropped with this error and ends what it
                 // holds; the process itself is ended here.
-                let _ = proc.start_kill();
-                let _ = proc.wait().await;
-                Err(e)
+                let kill = proc.start_kill();
+                Err(super::discard_started_process(e, kill, proc.wait(), super::STOP_TIMEOUT).await)
             }
         }
     }
@@ -1632,6 +1660,48 @@ mod stop_tests {
             job_not_empty_error(1, None).to_string(),
             "1 process(es) still in the agent's job"
         );
+    }
+
+    /// A process that could not be put in its job and could not be killed
+    /// either: the start fails at once with both errors, without waiting for
+    /// an exit that will not come, and with an error that is not retried.
+    #[tokio::test]
+    async fn unconfined_process_that_cannot_be_killed_fails_at_once() {
+        let started = std::time::Instant::now();
+        let err = super::discard_started_process(
+            anyhow::anyhow!("could not put the agent in a job object: denied"),
+            Err(std::io::Error::other("kill denied")),
+            std::future::poll_fn(|_| -> std::task::Poll<std::io::Result<()>> {
+                panic!("waited for a process that was not killed")
+            }),
+            std::time::Duration::from_secs(600),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(
+            err.to_string(),
+            "could not put the agent in a job object: denied; the agent could not be killed: kill denied"
+        );
+        assert!(err.downcast_ref::<super::RequestTimeout>().is_none());
+    }
+
+    /// A killed process whose exit is not seen: the wait ends at its bound.
+    #[tokio::test]
+    async fn waiting_for_a_killed_unconfined_process_is_bounded() {
+        let started = std::time::Instant::now();
+        let err = super::discard_started_process(
+            anyhow::anyhow!("could not resume the agent: denied"),
+            Ok(()),
+            std::future::pending::<std::io::Result<()>>(),
+            std::time::Duration::from_millis(100),
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            err.to_string(),
+            "could not resume the agent: denied; the killed agent did not exit within 100ms"
+        );
+        assert!(err.downcast_ref::<super::RequestTimeout>().is_none());
     }
 
     /// Processes the agent starts as soon as it runs are in its job, and

@@ -1,5 +1,6 @@
 use crate::acp::connection::{
-    AcpConnection, PendingMap, PendingResponse, RequestTimeout, StdinWriter,
+    not_stopped_in_time, AcpConnection, PendingMap, PendingResponse, RequestTimeout, StdinWriter,
+    STOP_TIMEOUT,
 };
 use crate::acp::protocol::ConfigOption;
 use crate::config::AgentConfig;
@@ -8,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex, OwnedMutexGuard, RwLock};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
@@ -38,8 +39,12 @@ struct PoolState {
     /// Includes both suspended sessions and active sessions so a process restart
     /// can recover any live thread via `session/load`.
     persisted: HashMap<String, String>,
-    /// Serializes create/resume work per thread so rapid same-thread requests
-    /// cannot race each other into duplicate `session/load` attempts.
+    /// Per-thread start lock. A start holds it from its check for retired
+    /// agents until its connection is placed, so rapid same-thread requests
+    /// cannot race each other into duplicate `session/load` attempts. Every
+    /// removal of a thread's connection takes it too, so no agent is retired
+    /// for a thread between that check and the spawn. An entry is only
+    /// forgotten while no task holds or waits on it.
     creating: HashMap<String, Arc<Mutex<()>>>,
 }
 
@@ -48,6 +53,9 @@ pub struct SessionPool {
     /// Connections taken out of the pool whose agent is not yet confirmed
     /// gone. A plain mutex, so a drop guard can add to it.
     retired: RetiredMap,
+    /// How long a start waits for the thread's retired agents to be confirmed
+    /// gone, a turn still holding one included.
+    stop_timeout: std::time::Duration,
     config: AgentConfig,
     max_sessions: usize,
     mapping_path: PathBuf,
@@ -80,19 +88,31 @@ fn retire(retired: &RetiredMap, thread_id: &str, conn: Arc<Mutex<AcpConnection>>
     let retired = Arc::clone(retired);
     let thread_id = thread_id.to_string();
     runtime.spawn(async move {
-        if let Err(e) = stop_retired_conn(&retired, &thread_id, &conn).await {
+        if let Err(e) = stop_retired_conn(&retired, &thread_id, &conn, None).await {
             warn!(thread_id, error = %e, "retired agent not confirmed stopped; the next start for this thread retries");
         }
     });
 }
 
-/// Stop one retired agent and, once its exit is confirmed, forget it.
+/// Stop one retired agent and, once its exit is confirmed, forget it. With a
+/// `(deadline, bound)`, waiting for a turn that still holds the connection
+/// counts against the deadline, and the agent stays retired if its exit is
+/// not confirmed by then.
 async fn stop_retired_conn(
     retired: &RetiredMap,
     thread_id: &str,
     conn: &Arc<Mutex<AcpConnection>>,
+    deadline: Option<(Instant, std::time::Duration)>,
 ) -> Result<()> {
-    conn.lock().await.stop().await?;
+    match deadline {
+        None => conn.lock().await.stop().await?,
+        Some((deadline, bound)) => {
+            let Ok(mut conn) = tokio::time::timeout_at(deadline, conn.lock()).await else {
+                return Err(not_stopped_in_time(bound));
+            };
+            conn.stop_by(deadline, bound).await?;
+        }
+    }
     let mut map = lock_retired(retired);
     if let Some(conns) = map.get_mut(thread_id) {
         conns.retain(|c| !Arc::ptr_eq(c, conn));
@@ -103,15 +123,21 @@ async fn stop_retired_conn(
     Ok(())
 }
 
-/// Wait until every agent retired for `thread_id` is confirmed gone. An error
-/// means one may still be running, and no agent may be started for the thread.
-async fn stop_retired(retired: &RetiredMap, thread_id: &str) -> Result<()> {
+/// Wait, for at most `bound` in all, until every agent retired for
+/// `thread_id` is confirmed gone. An error means one may still be running,
+/// and no agent may be started for the thread.
+async fn stop_retired(
+    retired: &RetiredMap,
+    thread_id: &str,
+    bound: std::time::Duration,
+) -> Result<()> {
+    let deadline = Instant::now() + bound;
     let conns = lock_retired(retired)
         .get(thread_id)
         .cloned()
         .unwrap_or_default();
     for conn in conns {
-        stop_retired_conn(retired, thread_id, &conn).await?;
+        stop_retired_conn(retired, thread_id, &conn, Some((deadline, bound))).await?;
     }
     Ok(())
 }
@@ -178,7 +204,13 @@ impl Drop for Unplaced<'_> {
     }
 }
 
-type EvictionCandidate = (String, Arc<Mutex<AcpConnection>>, Instant, Option<String>);
+/// A session to evict from a full pool: its thread key, its connection held
+/// so no turn starts on it, and its thread's start lock, if it has one.
+type EvictionCandidate = (
+    String,
+    OwnedMutexGuard<AcpConnection>,
+    Option<OwnedMutexGuard<()>>,
+);
 
 fn remove_if_same_handle<T>(
     map: &mut HashMap<String, Arc<Mutex<T>>>,
@@ -258,6 +290,7 @@ impl SessionPool {
                 creating: HashMap::new(),
             }),
             retired: RetiredMap::default(),
+            stop_timeout: STOP_TIMEOUT,
             config,
             max_sessions,
             mapping_path,
@@ -339,8 +372,10 @@ impl SessionPool {
         let _create_guard = create_gate.lock().await;
 
         // An agent removed from this thread must be gone before another
-        // starts for it.
-        stop_retired(&self.retired, thread_id).await?;
+        // starts for it. Every removal of the thread's connection takes the
+        // start lock held from here, so none is retired between this check
+        // and the spawn below.
+        stop_retired(&self.retired, thread_id, self.stop_timeout).await?;
 
         let (existing, saved_session_id) = {
             let state = self.state.read().await;
@@ -363,39 +398,6 @@ impl SessionPool {
             // A connection with an unusable stdin can still have a running
             // agent; it must be gone before its replacement starts.
             conn.stop().await?;
-        }
-
-        // Snapshot active handles so we can inspect them outside the state lock.
-        let snapshot: Vec<(String, Arc<Mutex<AcpConnection>>)> = {
-            let state = self.state.read().await;
-            state
-                .active
-                .iter()
-                .map(|(k, v)| (k.clone(), Arc::clone(v)))
-                .collect()
-        };
-
-        let mut eviction_candidate: Option<EvictionCandidate> = None;
-        let mut skipped_locked_candidates = 0usize;
-        for (key, conn) in snapshot {
-            if key == thread_id {
-                continue;
-            }
-            let conn_handle = Arc::clone(&conn);
-            let Ok(conn) = conn.try_lock() else {
-                skipped_locked_candidates += 1;
-                continue;
-            };
-            let candidate = (
-                key,
-                conn_handle,
-                conn.last_active,
-                conn.acp_session_id.clone(),
-            );
-            match &eviction_candidate {
-                Some((_, _, oldest_last_active, _)) if candidate.2 >= *oldest_last_active => {}
-                _ => eviction_candidate = Some(candidate),
-            }
         }
 
         // Build the replacement connection outside the state lock so one stuck
@@ -461,27 +463,56 @@ impl SessionPool {
         }
 
         if state.active.len() >= self.max_sessions {
-            if let Some((key, expected_conn, _, sid)) = eviction_candidate {
-                if let Some(evicted) =
-                    remove_if_same_handle(&mut state.active, &key, &expected_conn)
-                {
-                    retire(&self.retired, &key, evicted);
-                    state.cancel_handles.remove(&key);
-                    info!(evicted = %key, "pool full, suspending oldest idle session");
-                    if let Some(sid) = sid {
-                        state.persisted.insert(key.clone(), sid.clone());
-                        state.suspended.insert(key, sid);
-                    } else {
-                        state.persisted.remove(&key);
-                    }
-                } else {
-                    warn!(evicted = %key, "pool full but eviction candidate changed before removal");
+            // Pick the session to evict now rather than before the start: one
+            // that was idle then may have begun a turn since. A session whose
+            // connection is in use, or whose thread has a start in progress,
+            // is not evicted. The guards are held until it is retired.
+            let state = &mut *state;
+            let mut candidate: Option<EvictionCandidate> = None;
+            let mut skipped_busy = 0usize;
+            for (key, conn) in &state.active {
+                if key == thread_id {
+                    continue;
                 }
-            } else if skipped_locked_candidates > 0 {
+                let Ok(conn) = Arc::clone(conn).try_lock_owned() else {
+                    skipped_busy += 1;
+                    continue;
+                };
+                let start_guard = match state.creating.get(key) {
+                    Some(gate) => match Arc::clone(gate).try_lock_owned() {
+                        Ok(guard) => Some(guard),
+                        Err(_) => {
+                            skipped_busy += 1;
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
+                if candidate
+                    .as_ref()
+                    .is_some_and(|(_, oldest, _)| oldest.last_active <= conn.last_active)
+                {
+                    continue;
+                }
+                candidate = Some((key.clone(), conn, start_guard));
+            }
+            if let Some((key, conn, _start_guard)) = candidate {
+                let sid = conn.acp_session_id.clone();
+                if let Some(evicted) = state.active.remove(&key) {
+                    retire(&self.retired, &key, evicted);
+                }
+                state.cancel_handles.remove(&key);
+                info!(evicted = %key, "pool full, suspending oldest idle session");
+                if let Some(sid) = sid {
+                    state.persisted.insert(key.clone(), sid.clone());
+                    state.suspended.insert(key, sid);
+                } else {
+                    state.persisted.remove(&key);
+                }
+            } else if skipped_busy > 0 {
                 warn!(
                     max_sessions = self.max_sessions,
-                    skipped_locked_candidates,
-                    "pool full but all other sessions were busy during eviction scan"
+                    skipped_busy, "pool full but all other sessions were busy"
                 );
             }
         }
@@ -712,6 +743,16 @@ impl SessionPool {
             let _ = stdin.write_line(&data).await;
         }
 
+        // Wait for a start in progress for the thread, one whose task was
+        // aborted but not yet dropped included (dropping it retires its
+        // agent), so the removal below cannot fall between that start's
+        // check for retired agents and its spawn.
+        let start_gate = {
+            let mut state = self.state.write().await;
+            get_or_insert_gate(&mut state.creating, thread_id)
+        };
+        let _start_guard = start_gate.lock().await;
+
         let mut state = self.state.write().await;
         let removed = state.active.remove(thread_id);
         let had_active = removed.is_some();
@@ -721,7 +762,16 @@ impl SessionPool {
         state.cancel_handles.remove(thread_id);
         state.suspended.remove(thread_id);
         state.persisted.remove(thread_id);
-        state.creating.remove(thread_id);
+        // Forget the start lock unless another task holds or waits on it
+        // (the map's entry and `start_gate` are the only references then).
+        if state
+            .creating
+            .get(thread_id)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &start_gate))
+            && Arc::strong_count(&start_gate) == 2
+        {
+            state.creating.remove(thread_id);
+        }
         self.save_mapping(&state.persisted);
         if had_active {
             info!(thread_id, "session reset");
@@ -762,6 +812,15 @@ impl SessionPool {
 
         let mut state = self.state.write().await;
         for (key, expected_conn, sid) in stale {
+            // A thread with a start in progress keeps its connection for this
+            // round: removing it then could put an agent next to it.
+            let _start_guard = match state.creating.get(&key) {
+                Some(gate) => match Arc::clone(gate).try_lock_owned() {
+                    Ok(guard) => Some(guard),
+                    Err(_) => continue,
+                },
+                None => None,
+            };
             if let Some(idle) = remove_if_same_handle(&mut state.active, &key, &expected_conn) {
                 retire(&self.retired, &key, idle);
                 info!(thread_id = %key, "cleaning up idle session");
@@ -916,6 +975,7 @@ while IFS= read -r line; do
         case "$line" in *'"jetbrains":{"air":{"version":1}}'*) ;; *) exit 1 ;; esac
       fi
       if [ "$FAKE_STALL_INIT" = "$n" ]; then continue; fi
+      if [ "$FAKE_SLOW_INIT" = "$n" ]; then sleep 1; fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"agentInfo":{"name":"fake"}}}\n' "$id" ;;
     session/load)
       case "$FAKE_LOAD" in
@@ -977,6 +1037,7 @@ done
                 creating: HashMap::new(),
             }),
             retired: super::RetiredMap::default(),
+            stop_timeout: super::STOP_TIMEOUT,
             config: crate::config::AgentConfig {
                 command: "/bin/sh".into(),
                 args: vec![script.to_string_lossy().into_owned()],
@@ -1527,16 +1588,13 @@ done
     #[tokio::test]
     async fn respawn_fails_while_old_agent_cannot_be_stopped() {
         let dir = tempfile::tempdir().unwrap();
-        let pool = fake_pool(
+        let mut pool = fake_pool(
             dir.path(),
             &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
         );
         pool.get_or_create(THREAD).await.unwrap();
-        let old = pool.state.read().await.active.get(THREAD).cloned().unwrap();
         // Shorter than the SIGTERM grace, and the agent ignores SIGTERM.
-        old.lock()
-            .await
-            .set_stop_timeout(std::time::Duration::from_millis(100));
+        pool.stop_timeout = std::time::Duration::from_millis(100);
 
         pool.reset_session(THREAD).await.unwrap();
         for _ in 0..2 {
@@ -1557,11 +1615,227 @@ done
             );
         }
 
-        old.lock()
-            .await
-            .set_stop_timeout(std::time::Duration::from_secs(10));
+        pool.stop_timeout = super::STOP_TIMEOUT;
         pool.get_or_create(THREAD).await.unwrap();
         assert_no_overlap(dir.path(), 2, 1);
+        stop_active(&pool).await;
+    }
+
+    /// Waits until the fake agents' log has `line`.
+    #[cfg(unix)]
+    async fn wait_for_log(dir: &std::path::Path, line: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !agent_log(dir).iter().any(|l| l == line) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no {line:?} in the log"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Puts a retired agent for THREAD in the pool whose connection the
+    /// caller holds, so a start for THREAD waits in its check for retired
+    /// agents until the guard is dropped.
+    #[cfg(unix)]
+    async fn hold_start_in_retired_check(
+        pool: &super::SessionPool,
+        dir: &std::path::Path,
+    ) -> tokio::sync::OwnedMutexGuard<crate::acp::connection::AcpConnection> {
+        let decoy = crate::acp::connection::AcpConnection::spawn(
+            "/bin/sh",
+            &["-c".into(), "exec sleep 600".into()],
+            &dir.to_string_lossy(),
+            &HashMap::new(),
+            &[],
+        )
+        .await
+        .unwrap();
+        let decoy = Arc::new(Mutex::new(decoy));
+        let held = Arc::clone(&decoy).lock_owned().await;
+        super::lock_retired(&pool.retired)
+            .entry(THREAD.to_string())
+            .or_default()
+            .push(decoy);
+        held
+    }
+
+    /// C1-c ordering A: the task starting an agent is aborted during
+    /// `initialize` and the thread is reset at once, before the aborted task
+    /// has been dropped. The next start must wait for that agent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_right_after_aborting_a_start_waits_for_its_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[
+                ("FAKE_LOAD", "ok"),
+                ("FAKE_STALL_INIT", "2"),
+                ("FAKE_IGNORE_TERM", "yes"),
+            ],
+        ));
+        pool.get_or_create(THREAD).await.unwrap();
+        pool.reset_session(THREAD).await.unwrap();
+        let starting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get_or_create(THREAD).await })
+        };
+        wait_for_log(dir.path(), "2 initialize").await;
+
+        // As the reset command does: abort, without waiting, then reset.
+        starting.abort();
+        let _ = pool.reset_session(THREAD).await;
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_no_overlap(dir.path(), 3, 2);
+        stop_active(&pool).await;
+    }
+
+    /// C1-c ordering B: idle cleanup removes the thread's connection while a
+    /// start for the thread is past its check for retired agents. The start
+    /// must not run an agent next to the removed one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn idle_cleanup_during_a_start_does_not_overlap_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
+        ));
+        pool.get_or_create(THREAD).await.unwrap();
+        let held = hold_start_in_retired_check(&pool, dir.path()).await;
+        let starting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get_or_create(THREAD).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        pool.cleanup_idle(0).await;
+        drop(held);
+        starting.await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        pool.cleanup_idle(0).await;
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_no_overlap(dir.path(), 2, 1);
+        stop_active(&pool).await;
+    }
+
+    /// C1-c ordering B: the same with a reset.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reset_during_a_start_does_not_overlap_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = Arc::new(fake_pool(
+            dir.path(),
+            &[("FAKE_LOAD", "ok"), ("FAKE_IGNORE_TERM", "yes")],
+        ));
+        pool.get_or_create(THREAD).await.unwrap();
+        let held = hold_start_in_retired_check(&pool, dir.path()).await;
+        let starting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get_or_create(THREAD).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let resetting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.reset_session(THREAD).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(held);
+        starting.await.unwrap().unwrap();
+        resetting.await.unwrap().unwrap();
+        pool.get_or_create(THREAD).await.unwrap();
+
+        assert_no_overlap(dir.path(), 2, 1);
+        stop_active(&pool).await;
+    }
+
+    /// C1-c: a turn that keeps the removed connection busy must not hold up
+    /// the next start past the stop deadline. The start fails, without
+    /// starting an agent, and succeeds once the turn has ended.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn respawn_fails_in_time_while_a_turn_holds_the_old_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = fake_pool(dir.path(), &[("FAKE_LOAD", "ok")]);
+        pool.get_or_create(THREAD).await.unwrap();
+        let old = pool.state.read().await.active.get(THREAD).cloned().unwrap();
+        let turn = old.lock().await;
+
+        pool.reset_session(THREAD).await.unwrap();
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            pool.get_or_create(THREAD),
+        )
+        .await
+        .expect("the start waited past the stop deadline")
+        .expect_err("the old agent is still in use");
+        assert!(started.elapsed() < std::time::Duration::from_secs(12));
+        assert!(err
+            .to_string()
+            .starts_with("the old agent could not be stopped"));
+        assert!(pid_alive(dir.path(), "pid-1"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("spawns"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+
+        drop(turn);
+        pool.get_or_create(THREAD).await.unwrap();
+        assert_eq!(overlaps(dir.path(), 2, 1), Vec::<String>::new());
+        assert!(!pid_alive(dir.path(), "pid-1"));
+        stop_active(&pool).await;
+    }
+
+    /// A full pool must not evict a session that began a turn while the new
+    /// agent was starting: the start is refused instead, and the busy session
+    /// stays in the pool.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn full_pool_does_not_evict_a_session_that_became_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = fake_pool(dir.path(), &[("FAKE_LOAD", "ok"), ("FAKE_SLOW_INIT", "2")]);
+        pool.max_sessions = 1;
+        let pool = Arc::new(pool);
+        pool.get_or_create("discord:other").await.unwrap();
+        let other = pool
+            .state
+            .read()
+            .await
+            .active
+            .get("discord:other")
+            .cloned()
+            .unwrap();
+
+        let starting = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move { pool.get_or_create(THREAD).await })
+        };
+        wait_for_log(dir.path(), "2 initialize").await;
+        let turn = other.lock().await;
+
+        let err = tokio::time::timeout(std::time::Duration::from_secs(15), starting)
+            .await
+            .expect("the start hung")
+            .unwrap()
+            .expect_err("the only other session is busy");
+        assert!(err.to_string().starts_with("pool exhausted"));
+        assert!(pool
+            .state
+            .read()
+            .await
+            .active
+            .get("discord:other")
+            .is_some_and(|conn| Arc::ptr_eq(conn, &other)));
+        assert!(pid_alive(dir.path(), "pid-1"));
+
+        drop(turn);
         stop_active(&pool).await;
     }
 
