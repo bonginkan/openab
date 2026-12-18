@@ -128,6 +128,8 @@ pub struct AcpConnection {
     pub config_options: Vec<ConfigOption>,
     pub last_active: Instant,
     pub session_reset: bool,
+    /// When the agent process was spawned; used to time startup.
+    spawned_at: Instant,
     _reader_handle: JoinHandle<()>,
     _stderr_handle: Option<JoinHandle<()>>,
 }
@@ -311,6 +313,105 @@ pub(crate) async fn run_reader_loop<R, W>(
     *sub = None;
 }
 
+/// A JSON-RPC request that did not complete within its per-method timeout,
+/// either while writing it to the agent's stdin or while waiting for the
+/// response. Kept as a typed error so callers can tell a stuck agent apart
+/// from an agent that answered with an error.
+#[derive(Debug)]
+pub(crate) struct RequestTimeout {
+    pub(crate) method: String,
+    pub(crate) written: bool,
+    pub(crate) timeout: std::time::Duration,
+}
+
+impl std::fmt::Display for RequestTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secs = self.timeout.as_secs();
+        if self.written {
+            write!(
+                f,
+                "timeout waiting for {} response after {secs}s",
+                self.method
+            )
+        } else {
+            write!(f, "timeout writing {} request after {secs}s", self.method)
+        }
+    }
+}
+
+impl std::error::Error for RequestTimeout {}
+
+fn request_timeout(method: &str) -> std::time::Duration {
+    let secs = if method == "session/new" { 120 } else { 30 };
+    std::time::Duration::from_secs(secs)
+}
+
+async fn write_line<W>(writer: &Mutex<W>, data: &str) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    debug!(data = data.trim(), "acp_send");
+    let mut w = writer.lock().await;
+    w.write_all(data.as_bytes()).await?;
+    w.write_all(b"\n").await?;
+    w.flush().await?;
+    Ok(())
+}
+
+/// Send one JSON-RPC request and wait for its response. The stdin write and
+/// the response wait share one `timeout`, so an agent that stops reading its
+/// stdin cannot block the caller forever. The pending entry is removed on any
+/// failure so it does not leak. `on_written` runs once the request is flushed.
+pub(crate) async fn send_request_bounded<W>(
+    writer: &Mutex<W>,
+    pending: &PendingMap,
+    id: u64,
+    method: &str,
+    data: &str,
+    timeout: std::time::Duration,
+    on_written: impl FnOnce(),
+) -> Result<JsonRpcMessage>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (tx, rx) = oneshot::channel();
+    pending
+        .lock()
+        .await
+        .insert(id, PendingResponse::forwarding(tx));
+
+    let mut written = false;
+    let exchange = async {
+        write_line(writer, data).await?;
+        written = true;
+        on_written();
+        rx.await
+            .map_err(|_| anyhow!("channel closed waiting for {method}"))
+    };
+    let bounded = tokio::time::timeout(timeout, exchange).await;
+    let outcome = match bounded {
+        Ok(result) => result,
+        Err(_) => Err(RequestTimeout {
+            method: method.to_string(),
+            written,
+            timeout,
+        }
+        .into()),
+    };
+    let resp = match outcome {
+        Ok(resp) => resp,
+        Err(e) => {
+            pending.lock().await.remove(&id);
+            return Err(e);
+        }
+    };
+
+    if let Some(err) = &resp.error {
+        return Err(anyhow!("{err}"));
+    }
+    Ok(resp)
+}
+
 impl AcpConnection {
     pub async fn spawn(
         command: &str,
@@ -402,6 +503,7 @@ impl AcpConnection {
                 "[agent].env/inherit_env is set -- these values are accessible to the agent and could be exfiltrated via prompt injection"
             );
         }
+        let spawned_at = Instant::now();
         let mut proc = cmd
             .spawn()
             .map_err(|e| anyhow!("failed to spawn {command}: {e}"))?;
@@ -466,6 +568,7 @@ impl AcpConnection {
             config_options: Vec::new(),
             last_active: Instant::now(),
             session_reset: false,
+            spawned_at,
             _reader_handle: reader_handle,
             _stderr_handle: stderr_handle,
         })
@@ -476,37 +579,32 @@ impl AcpConnection {
     }
 
     pub(crate) async fn send_raw(&self, data: &str) -> Result<()> {
-        debug!(data = data.trim(), "acp_send");
-        let mut w = self.stdin.lock().await;
-        w.write_all(data.as_bytes()).await?;
-        w.write_all(b"\n").await?;
-        w.flush().await?;
-        Ok(())
+        write_line(&self.stdin, data).await
     }
 
     async fn send_request(&self, method: &str, params: Option<Value>) -> Result<JsonRpcMessage> {
+        self.send_request_then(method, params, || {}).await
+    }
+
+    async fn send_request_then(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        on_written: impl FnOnce(),
+    ) -> Result<JsonRpcMessage> {
         let id = self.next_id();
         let req = JsonRpcRequest::new(id, method, params);
         let data = serde_json::to_string(&req)?;
-
-        let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .await
-            .insert(id, PendingResponse::forwarding(tx));
-
-        self.send_raw(&data).await?;
-
-        let timeout_secs = if method == "session/new" { 120 } else { 30 };
-        let resp = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx)
-            .await
-            .map_err(|_| anyhow!("timeout waiting for {method} response"))?
-            .map_err(|_| anyhow!("channel closed waiting for {method}"))?;
-
-        if let Some(err) = &resp.error {
-            return Err(anyhow!("{err}"));
-        }
-        Ok(resp)
+        send_request_bounded(
+            &self.stdin,
+            &self.pending,
+            id,
+            method,
+            &data,
+            request_timeout(method),
+            on_written,
+        )
+        .await
     }
 
     pub async fn initialize(&mut self, codex_message_phases: bool) -> Result<()> {
@@ -515,14 +613,19 @@ impl AcpConnection {
         } else {
             json!({})
         };
+        let spawned_at = self.spawned_at;
         let resp = self
-            .send_request(
+            .send_request_then(
                 "initialize",
                 Some(json!({
                     "protocolVersion": 1,
                     "clientCapabilities": capabilities,
                     "clientInfo": {"name": "openab", "version": "0.1.0"},
                 })),
+                || {
+                    let elapsed_ms = spawned_at.elapsed().as_millis() as u64;
+                    info!(elapsed_ms, "initialize sent");
+                },
             )
             .await?;
 
@@ -740,6 +843,8 @@ impl AcpConnection {
     /// Kill the entire process group: SIGTERM → SIGKILL.
     /// Uses std::thread (not tokio::spawn) so SIGKILL fires even during
     /// runtime shutdown or panic unwinding.
+    /// On Windows, `taskkill /T /F` kills the child and all of its descendants;
+    /// it is a plain std process so it also runs outside the tokio runtime.
     fn kill_process_group(&mut self) {
         let pgid = match self.child_pgid {
             Some(pid) if pid > 0 => pid,
@@ -759,9 +864,21 @@ impl AcpConnection {
                 }
             });
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            let _ = pgid; // suppress unused warning on Windows
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pgid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = pgid;
         }
     }
 }
@@ -1112,6 +1229,121 @@ mod reader_loop_tests {
         let forwarded =
             tokio::time::timeout(std::time::Duration::from_millis(100), sub_rx.recv()).await;
         assert!(forwarded.is_err());
+        assert!(pending.lock().await.is_empty());
+
+        drop(agent_stdout_writer);
+        handle.await.unwrap();
+    }
+
+    /// An agent that never reads its stdin must not block a request forever:
+    /// the write itself is bounded by the request timeout, and the pending
+    /// entry is removed.
+    #[tokio::test]
+    async fn blocked_stdin_write_is_bounded_by_request_timeout() {
+        // A 1-byte pipe whose read half is never read fills up immediately.
+        let (agent_stdin_writer, _agent_stdin_reader) = duplex(1);
+        let writer = Mutex::new(agent_stdin_writer);
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut written = false;
+
+        let err = send_request_bounded(
+            &writer,
+            &pending,
+            1,
+            "initialize",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+            std::time::Duration::from_millis(100),
+            || written = true,
+        )
+        .await
+        .expect_err("blocked write should time out");
+
+        let timeout = err
+            .downcast_ref::<RequestTimeout>()
+            .expect("error should be a RequestTimeout");
+        assert!(!timeout.written);
+        assert!(!written);
+        assert_eq!(
+            err.to_string(),
+            "timeout writing initialize request after 0s"
+        );
+        assert!(pending.lock().await.is_empty());
+    }
+
+    /// A request that is written but never answered times out with the
+    /// response-phase error and does not leave its pending entry behind.
+    #[tokio::test]
+    async fn unanswered_request_times_out_and_clears_pending() {
+        let (agent_stdin_writer, _agent_stdin_reader) = duplex(8 * 1024);
+        let writer = Mutex::new(agent_stdin_writer);
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let mut written = false;
+
+        let err = send_request_bounded(
+            &writer,
+            &pending,
+            2,
+            "initialize",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}",
+            std::time::Duration::from_millis(100),
+            || written = true,
+        )
+        .await
+        .expect_err("unanswered request should time out");
+
+        let timeout = err
+            .downcast_ref::<RequestTimeout>()
+            .expect("error should be a RequestTimeout");
+        assert!(timeout.written);
+        assert!(written);
+        assert!(err
+            .to_string()
+            .starts_with("timeout waiting for initialize response"));
+        assert!(pending.lock().await.is_empty());
+    }
+
+    /// A request answered through the reader loop resolves normally.
+    #[tokio::test]
+    async fn answered_request_resolves_within_timeout() {
+        let (mut agent_stdout_writer, agent_stdout_reader) = duplex(8 * 1024);
+        let (agent_stdin_writer, agent_stdin_reader) = duplex(8 * 1024);
+        let writer = Arc::new(Mutex::new(agent_stdin_writer));
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let notify_tx: Arc<Mutex<Option<mpsc::UnboundedSender<JsonRpcMessage>>>> =
+            Arc::new(Mutex::new(None));
+        let handle = tokio::spawn(run_reader_loop(
+            agent_stdout_reader,
+            writer.clone(),
+            pending.clone(),
+            notify_tx,
+        ));
+
+        let request = send_request_bounded(
+            &writer,
+            &pending,
+            3,
+            "initialize",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\"}",
+            std::time::Duration::from_secs(2),
+            || {},
+        );
+        let answer = async {
+            // Reply only after the request has been received, as an agent would.
+            let mut line = String::new();
+            BufReader::new(agent_stdin_reader)
+                .read_line(&mut line)
+                .await
+                .unwrap();
+            assert!(line.contains("\"id\":3"));
+            agent_stdout_writer
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\n")
+                .await
+                .unwrap();
+            agent_stdout_writer.flush().await.unwrap();
+        };
+        let (resp, ()) = tokio::join!(request, answer);
+
+        assert_eq!(resp.expect("request should resolve").id, Some(3));
         assert!(pending.lock().await.is_empty());
 
         drop(agent_stdout_writer);

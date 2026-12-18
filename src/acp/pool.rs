@@ -1,4 +1,4 @@
-use crate::acp::connection::{AcpConnection, PendingMap, PendingResponse};
+use crate::acp::connection::{AcpConnection, PendingMap, PendingResponse, RequestTimeout};
 use crate::acp::protocol::ConfigOption;
 use crate::config::AgentConfig;
 use anyhow::{anyhow, Result};
@@ -71,6 +71,44 @@ fn get_or_insert_gate(map: &mut HashMap<String, Arc<Mutex<()>>>, key: &str) -> A
         .clone()
 }
 
+/// Run one agent startup attempt (spawn + initialize) and, if it fails with a
+/// request timeout, run it once more. A failed attempt drops its connection,
+/// which kills the agent process tree. Errors other than a timeout are
+/// returned as-is without a retry.
+async fn start_with_retry<T, F, Fut>(mut attempt: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    const ATTEMPTS: u32 = 2;
+    let mut attempt_no = 1;
+    loop {
+        let started = Instant::now();
+        let err = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(e) => e,
+        };
+        let Some(timeout) = err.downcast_ref::<RequestTimeout>() else {
+            return Err(err);
+        };
+        let elapsed_secs = started.elapsed().as_secs();
+        warn!(
+            attempt = attempt_no,
+            elapsed_secs,
+            error = %err,
+            "agent startup timed out"
+        );
+        if attempt_no >= ATTEMPTS {
+            return Err(anyhow!(
+                "agent did not start in time ({} timed out after {} s, retried once)",
+                timeout.method,
+                timeout.timeout.as_secs()
+            ));
+        }
+        attempt_no += 1;
+    }
+}
+
 impl SessionPool {
     pub fn new(config: AgentConfig, max_sessions: usize) -> Self {
         let openab_dir = std::env::var("HOME")
@@ -129,17 +167,22 @@ impl SessionPool {
         state.persisted.keys().cloned().collect()
     }
 
+    /// Spawn an agent and run `initialize`, retrying once on a timeout.
     async fn spawn_initialized_connection(&self) -> Result<AcpConnection> {
-        let mut conn = AcpConnection::spawn(
-            &self.config.command,
-            &self.config.args,
-            &self.config.working_dir,
-            &self.config.env,
-            &self.config.inherit_env,
-        )
-        .await?;
-        conn.initialize(self.codex_message_phases()).await?;
-        Ok(conn)
+        let codex_message_phases = self.codex_message_phases();
+        start_with_retry(|| async {
+            let mut conn = AcpConnection::spawn(
+                &self.config.command,
+                &self.config.args,
+                &self.config.working_dir,
+                &self.config.env,
+                &self.config.inherit_env,
+            )
+            .await?;
+            conn.initialize(codex_message_phases).await?;
+            Ok(conn)
+        })
+        .await
     }
 
     pub(crate) fn codex_message_phases(&self) -> bool {
@@ -619,8 +662,11 @@ impl SessionPool {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::{get_or_insert_gate, remove_if_same_handle};
+    use super::{get_or_insert_gate, remove_if_same_handle, start_with_retry};
+    use crate::acp::connection::RequestTimeout;
+    use anyhow::anyhow;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::sync::Mutex;
 
@@ -1008,5 +1054,82 @@ done
         assert!(pool.get_or_create(THREAD).await.is_err());
         assert!(!pool.state.read().await.active.contains_key(THREAD));
         assert_eq!(agent_log(dir.path()), ["1 initialize", "1 session/load"]);
+    }
+
+    fn init_timeout() -> anyhow::Error {
+        RequestTimeout {
+            method: "initialize".into(),
+            written: true,
+            timeout: std::time::Duration::from_secs(30),
+        }
+        .into()
+    }
+
+    /// Stands in for a spawned connection; counts drops so tests can check
+    /// that a timed-out attempt releases (and so kills) its agent.
+    struct FakeConn(Arc<AtomicUsize>);
+
+    impl Drop for FakeConn {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn start_with_retry_retries_once_after_timeout() {
+        let attempts = AtomicUsize::new(0);
+        let dropped = Arc::new(AtomicUsize::new(0));
+
+        let result = start_with_retry(|| {
+            let n = attempts.fetch_add(1, Ordering::SeqCst);
+            let conn = FakeConn(Arc::clone(&dropped));
+            async move {
+                if n == 0 {
+                    drop(conn);
+                    Err(init_timeout())
+                } else {
+                    Ok(conn)
+                }
+            }
+        })
+        .await;
+
+        let conn = result.expect("second attempt should succeed");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
+        drop(conn);
+    }
+
+    #[tokio::test]
+    async fn start_with_retry_gives_up_after_second_timeout() {
+        let attempts = AtomicUsize::new(0);
+
+        let err = start_with_retry(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(init_timeout()) }
+        })
+        .await
+        .expect_err("both attempts time out");
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            err.to_string(),
+            "agent did not start in time (initialize timed out after 30 s, retried once)"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_with_retry_does_not_retry_other_errors() {
+        let attempts = AtomicUsize::new(0);
+
+        let err = start_with_retry(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<(), _>(anyhow!("failed to spawn agent: not found")) }
+        })
+        .await
+        .expect_err("spawn error is returned");
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(err.to_string(), "failed to spawn agent: not found");
     }
 }
