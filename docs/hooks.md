@@ -1,6 +1,6 @@
-# Lifecycle Hooks
+# Hooks
 
-OpenAB supports lifecycle hooks that run custom scripts at specific points during the container lifecycle. Hooks are configured in `config.toml` under the `[hooks]` table.
+Configure optional scripts under `[hooks]` in `config.toml`. Omit a hook to keep the default behavior.
 
 ## Available Hooks
 
@@ -8,6 +8,32 @@ OpenAB supports lifecycle hooks that run custom scripts at specific points durin
 |------|--------|----------|
 | `pre_boot` | Before agent pool creation | Bootstrap files, sync from S3, install CLIs |
 | `pre_shutdown` | After pool shutdown, before exit | Backup state, sync to S3 |
+| `pre_prompt` | Once per accepted request, before steering or buffering | Look up context for a sender or conversation |
+
+## Per-request context
+
+Use a small trusted executable that reads one newline-terminated JSON object from stdin and writes UTF-8 context to stdout. This example uses a local script and allows delivery to continue if the lookup fails.
+
+```toml
+[hooks.pre_prompt]
+script = "/opt/openab/context.sh"
+timeout_seconds = 3
+on_failure = "warn"
+```
+
+For example, this Unix script uses `jq` to select a fixed note for one channel.
+
+```sh
+#!/bin/sh
+exec jq -r 'select(.channel == "slack" and .channel_id == "C123") | "Use UTC for dates in this channel."'
+```
+
+- **Input** is the same JSON object as the message's `<sender_context>`, including any optional thread or recovered context fields. OpenAB does not append the current prompt or attachments to stdin. Treat all strings as data. Only return information appropriate for the conversation's readers.
+- **Placement** is immediately after that message's standalone `<sender_context>` and before transcripts, typed text and images. OpenAB labels the output as untrusted and escapes `&`, `<` and `>` inside `<injected_context>`. Only the original sender metadata identifies the sender. Hook output grants no permissions and never changes routing or access checks.
+- **Limits** are 1–60 seconds per invocation (default 60), covering source resolution, I/O and process exit, and 16 KiB of stdout before escaping. Blank output adds nothing. Oversize output, invalid UTF-8, nonzero exit, I/O errors or a timeout discard the entire output. Stderr is discarded. With `warn`, OpenAB forwards the original request. With `abort` (default), only that request stops.
+- **Delivery** runs the hook for each Discord, Slack, gateway and cron request, including each arrival in a batch. An unsuccessful steer reuses the same context when queued. A public steer quote excludes the injected block. The durable queue stores the original input, so a restart runs the hook again on replay. Keep the script idempotent.
+
+Finish all work before returning. OpenAB stops remaining workers in the hook's Unix process group or Windows Job Object on exit, timeout or cancellation. On Unix, scripts must keep their workers in the group. On Windows, a hook that cannot join the job fails before its script runs.
 
 ## Configuration
 
@@ -53,8 +79,8 @@ on_failure = "abort"
 | `inline` | — | Script content (written to temp file and executed) |
 | `url` | — | Remote script URL (max 1 MiB) |
 | `sha256` | — | Required with `url` — hex-encoded SHA-256 of the script |
-| `timeout_seconds` | `60` | Max wall-clock time before the script is killed |
-| `on_failure` | `"abort"` | `"abort"` exits openab; `"warn"` logs and continues |
+| `timeout_seconds` | `60` | Wall-clock limit in seconds (1–60 for `pre_prompt`) |
+| `on_failure` | `"abort"` | `"abort"` fails the current operation. `"warn"` logs and continues. |
 
 ## Validation Rules
 
@@ -70,6 +96,8 @@ Scripts run with a sanitized environment:
 
 **Always passed:**
 - `HOME`, `PATH`, `USER` (unix) / `USERPROFILE`, `USERNAME`, `SystemRoot`, `SystemDrive` (windows)
+
+`pre_prompt` receives only the baseline variables above. The following additional variables are available to lifecycle scripts (`pre_boot` and `pre_shutdown`) only.
 
 **Cloud credentials (auto-detected and passed through):**
 - `AWS_*`, `AMAZON_*`, `ECS_CONTAINER_METADATA_URI*`

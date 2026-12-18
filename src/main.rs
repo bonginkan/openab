@@ -143,6 +143,9 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
+    if let Some(ref hook) = cfg.hooks.pre_prompt {
+        hooks::validate_hook("pre_prompt", hook)?;
+    }
     // Validate and run pre_boot hook (before agent pool creation)
     if let Some(ref hook) = cfg.hooks.pre_boot {
         hooks::validate_hook("pre_boot", hook)?;
@@ -178,7 +181,7 @@ async fn main() -> anyhow::Result<()> {
         info!(model = %cfg.stt.model, base_url = %cfg.stt.base_url, "STT enabled");
     }
 
-    let router = Arc::new(AdapterRouter::new(
+    let router = AdapterRouter::new(
         pool.clone(),
         cfg.reactions,
         cfg.live_status,
@@ -186,7 +189,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.pool.liveness_check_secs,
         cfg.attachments,
         agent_working_dir,
-    ));
+    );
+    let router = Arc::new(router.with_pre_prompt(cfg.hooks.pre_prompt));
 
     // Shutdown signal for Slack adapter
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);

@@ -27,6 +27,11 @@ use crate::spool::{now_ms, PersistedMessage, QueueSpool};
 type InFlightSet = std::collections::HashSet<String>;
 type ActiveReactions = HashMap<String, Arc<StatusReactionController>>;
 
+struct PromptLane {
+    order: tokio::sync::Mutex<()>,
+    cancelled: tokio::sync::watch::Sender<bool>,
+}
+
 // ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
@@ -79,6 +84,9 @@ pub enum BatchGrouping {
 /// Error returned by `Dispatcher::submit`.
 #[derive(Debug)]
 pub enum DispatchError {
+    Cancelled,
+    /// The operator configured pre_prompt to abort this arrival on failure.
+    PrePromptFailed,
     /// The per-thread consumer task has exited unexpectedly.
     ConsumerDead,
 }
@@ -86,6 +94,8 @@ pub enum DispatchError {
 impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Cancelled => write!(f, "dispatch cancelled during pre_prompt"),
+            Self::PrePromptFailed => write!(f, "pre_prompt hook rejected this message"),
             Self::ConsumerDead => write!(f, "dispatch consumer exited unexpectedly"),
         }
     }
@@ -125,6 +135,8 @@ impl ThreadHandle {
 /// records calls.
 #[async_trait]
 pub trait DispatchTarget: Send + Sync + 'static {
+    fn pre_prompt(&self) -> Option<&crate::config::HookConfig>;
+
     fn reactions_config(&self) -> &ReactionsConfig;
 
     /// Ensure the ACP session for `session_key` exists (idempotent).
@@ -148,11 +160,16 @@ pub trait DispatchTarget: Send + Sync + 'static {
         &self,
         session_key: &str,
         content_blocks: Vec<ContentBlock>,
+        injected: Option<&str>,
     ) -> Result<()>;
 }
 
 #[async_trait]
 impl DispatchTarget for AdapterRouter {
+    fn pre_prompt(&self) -> Option<&crate::config::HookConfig> {
+        self.pre_prompt.as_ref()
+    }
+
     fn reactions_config(&self) -> &ReactionsConfig {
         AdapterRouter::reactions_config(self)
     }
@@ -186,8 +203,9 @@ impl DispatchTarget for AdapterRouter {
         &self,
         session_key: &str,
         content_blocks: Vec<ContentBlock>,
+        injected: Option<&str>,
     ) -> Result<()> {
-        AdapterRouter::steer_prompt_blocks(self, session_key, content_blocks).await
+        AdapterRouter::steer_prompt_blocks(self, session_key, content_blocks, injected).await
     }
 }
 
@@ -243,6 +261,7 @@ pub fn dispatch_params(
 /// Constructed once in `main.rs` and shared via `Arc`. Platform adapters call
 /// `submit()` from their per-message `tokio::spawn`'d tasks.
 pub struct Dispatcher {
+    prompt_lanes: Mutex<HashMap<String, std::sync::Weak<PromptLane>>>,
     /// std::sync::Mutex — critical section has no .await; tokio::Mutex buys nothing here.
     per_thread: Mutex<HashMap<String, ThreadHandle>>,
     /// Monotonic counter for `ThreadHandle.generation` (§2.5). Pre-fetched on
@@ -284,6 +303,7 @@ impl Dispatcher {
         idle_timeout: Duration,
     ) -> Self {
         Self {
+            prompt_lanes: Mutex::new(HashMap::new()),
             per_thread: Mutex::new(HashMap::new()),
             next_generation: AtomicU64::new(0),
             target,
@@ -341,6 +361,67 @@ impl Dispatcher {
         format!("{}:{}", thread_channel.platform, logical_thread_id)
     }
 
+    fn persist(
+        &self,
+        thread_key: &str,
+        thread_channel: &ChannelRef,
+        adapter: &Arc<dyn ChatAdapter>,
+        msg: &mut BufferedMessage,
+    ) {
+        // Persist to the durable spool before buffering, so a restart replays it.
+        // Fresh messages (`spool_id == None`) are appended; a message replayed from
+        // the spool already has an id and is not re-persisted.
+        if msg.spool_id.is_none() {
+            if let Some(spool) = self.spool.as_ref() {
+                let persisted = PersistedMessage {
+                    id: 0, // assigned by append
+                    thread_key: thread_key.to_owned(),
+                    thread_channel: thread_channel.clone(),
+                    adapter_kind: adapter.platform().to_string(),
+                    sender_json: msg.sender_json.clone(),
+                    sender_name: msg.sender_name.clone(),
+                    prompt: msg.prompt.clone(),
+                    extra_blocks: msg.extra_blocks.clone(),
+                    trigger_msg: msg.trigger_msg.clone(),
+                    estimated_tokens: msg.estimated_tokens,
+                    other_bot_present: msg.other_bot_present,
+                    enqueued_at_ms: now_ms(),
+                };
+                msg.spool_id = Some(spool.append(persisted));
+            }
+        }
+    }
+
+    /// A slow hook must not let the next arrival in this lane overtake it.
+    /// Unrelated lanes can still run concurrently. Weak entries do not retain
+    /// finished queues or their messages.
+    fn prompt_lane(&self, key: &str) -> Arc<PromptLane> {
+        let mut lanes = self.prompt_lanes.lock().unwrap();
+        if let Some(lane) = lanes.get(key).and_then(std::sync::Weak::upgrade) {
+            return lane;
+        }
+        lanes.retain(|_, lane| lane.strong_count() != 0);
+        let lane = Arc::new(PromptLane {
+            order: tokio::sync::Mutex::new(()),
+            cancelled: tokio::sync::watch::Sender::new(false),
+        });
+        lanes.insert(key.to_owned(), Arc::downgrade(&lane));
+        lane
+    }
+
+    fn cancel_prompt_lanes(&self, matches: impl Fn(&str) -> bool) {
+        self.prompt_lanes.lock().unwrap().retain(|key, lane| {
+            let Some(lane) = lane.upgrade() else {
+                return false;
+            };
+            if matches(key) {
+                lane.cancelled.send_replace(true);
+                return false;
+            }
+            true
+        });
+    }
+
     /// Submit one arrival event for the given thread.
     ///
     /// - If the thread has no active consumer, one is spawned lazily.
@@ -363,6 +444,38 @@ impl Dispatcher {
         let target = Arc::clone(&self.target);
         let max_tokens = self.max_batch_tokens;
         let idle_timeout = self.idle_timeout;
+
+        let lane;
+        let _order;
+        let injected = if let Some(hook) = target.pre_prompt() {
+            // The optional hook can take seconds. Keep the raw input durable
+            // before waiting, including requests that may become steers.
+            lane = self.prompt_lane(&thread_key);
+            let mut cancel = lane.cancelled.subscribe();
+            self.persist(&thread_key, &thread_channel, &adapter, &mut msg);
+            let (guard, result) = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|&stopped| stopped) => return Err(DispatchError::Cancelled),
+                ready = async {
+                    let guard = lane.order.lock().await;
+                    let result = crate::hooks::pre_prompt(Some(hook), &msg.sender_json).await;
+                    (guard, result)
+                } => ready,
+            };
+            _order = guard;
+            match result {
+                Ok(context) => context,
+                Err(_) => {
+                    ack_pickup(&self.spool, &msg);
+                    let _ = adapter
+                        .add_reaction(&msg.trigger_msg, &target.reactions_config().emojis.error)
+                        .await;
+                    return Err(DispatchError::PrePromptFailed);
+                }
+            }
+        } else {
+            None
+        };
 
         // Immediate-steer fast path: if a turn is already in flight for this
         // thread's session, forward the message straight to the agent as a steer
@@ -391,7 +504,11 @@ impl Dispatcher {
                     &msg.prompt,
                     msg.extra_blocks.clone(),
                 );
-                match self.target.steer_prompt_blocks(&session_key, blocks).await {
+                match self
+                    .target
+                    .steer_prompt_blocks(&session_key, blocks, injected.as_deref())
+                    .await
+                {
                     Ok(()) => {
                         if let Some(reactions) = active_reactions {
                             reactions.move_to_message(msg.trigger_msg.clone()).await;
@@ -432,27 +549,12 @@ impl Dispatcher {
             }
         }
 
-        // Persist to the durable spool before buffering, so a restart replays it.
-        // Fresh messages (`spool_id == None`) are appended; a message replayed from
-        // the spool already has an id and is not re-persisted.
-        if msg.spool_id.is_none() {
-            if let Some(spool) = self.spool.as_ref() {
-                let persisted = PersistedMessage {
-                    id: 0, // assigned by append
-                    thread_key: thread_key.clone(),
-                    thread_channel: thread_channel.clone(),
-                    adapter_kind: adapter.platform().to_string(),
-                    sender_json: msg.sender_json.clone(),
-                    sender_name: msg.sender_name.clone(),
-                    prompt: msg.prompt.clone(),
-                    extra_blocks: msg.extra_blocks.clone(),
-                    trigger_msg: msg.trigger_msg.clone(),
-                    estimated_tokens: msg.estimated_tokens,
-                    other_bot_present: msg.other_bot_present,
-                    enqueued_at_ms: now_ms(),
-                };
-                msg.spool_id = Some(spool.append(persisted));
-            }
+        // Only persist the original arrival. An interrupted hook is re-run
+        // on replay, while a failed steer reuses this attempt's output.
+        self.persist(&thread_key, &thread_channel, &adapter, &mut msg);
+        if let Some(text) = injected {
+            msg.extra_blocks.insert(0, ContentBlock::Text { text });
+            msg.estimated_tokens = estimate_tokens(&msg.prompt, &msg.extra_blocks);
         }
 
         // Pre-fetch a generation in case we end up inserting a fresh handle.
@@ -594,6 +696,7 @@ impl Dispatcher {
     pub fn cancel_buffered_thread(&self, platform: &str, thread_id: &str) -> usize {
         let prefix = format!("{platform}:{thread_id}");
         let lane_prefix = format!("{prefix}:");
+        self.cancel_prompt_lanes(|key| key == prefix || key.starts_with(&lane_prefix));
         // SAFETY: no .await while this guard is held — function is sync.
         let mut map = self.per_thread.lock().unwrap();
         let keys: Vec<String> = map
@@ -655,6 +758,7 @@ impl Dispatcher {
     /// replayed on the next start, so their loss here is not terminal; without a
     /// spool they are dropped as before.
     pub fn shutdown(&self) {
+        self.cancel_prompt_lanes(|_| true);
         // SAFETY: no .await while this guard is held — function is sync.
         let persisted = self.spool.is_some();
         let mut map = self.per_thread.lock().unwrap();
@@ -1552,11 +1656,14 @@ mod tests {
     #[derive(Clone)]
     struct RecordedDispatch {
         block_count: usize,
+        #[cfg(unix)]
+        blocks: Vec<ContentBlock>,
         other_bot_present: bool,
     }
 
     /// Mock `DispatchTarget` — records calls; never touches a real session pool.
     struct MockDispatchTarget {
+        pre_prompt: Option<crate::config::HookConfig>,
         reactions: ReactionsConfig,
         calls: Mutex<Vec<RecordedDispatch>>,
         /// Block counts of recorded `steer_prompt_blocks` invocations.
@@ -1572,6 +1679,7 @@ mod tests {
     impl MockDispatchTarget {
         fn new() -> Self {
             Self {
+                pre_prompt: None,
                 reactions: ReactionsConfig::default(),
                 calls: Mutex::new(Vec::new()),
                 steers: Mutex::new(Vec::new()),
@@ -1592,6 +1700,10 @@ mod tests {
 
     #[async_trait]
     impl DispatchTarget for MockDispatchTarget {
+        fn pre_prompt(&self) -> Option<&crate::config::HookConfig> {
+            self.pre_prompt.as_ref()
+        }
+
         fn reactions_config(&self) -> &ReactionsConfig {
             &self.reactions
         }
@@ -1614,6 +1726,8 @@ mod tests {
         ) -> Result<()> {
             self.calls.lock().unwrap().push(RecordedDispatch {
                 block_count: content_blocks.len(),
+                #[cfg(unix)]
+                blocks: content_blocks,
                 other_bot_present,
             });
             if let Some(msg) = self.stream_err.lock().unwrap().take() {
@@ -1626,8 +1740,12 @@ mod tests {
             &self,
             _session_key: &str,
             content_blocks: Vec<ContentBlock>,
+            injected: Option<&str>,
         ) -> Result<()> {
-            self.steers.lock().unwrap().push(content_blocks.len());
+            self.steers
+                .lock()
+                .unwrap()
+                .push(content_blocks.len() + usize::from(injected.is_some()));
             if let Some(msg) = self.steer_err.lock().unwrap().take() {
                 return Err(anyhow::anyhow!(msg));
             }
@@ -1997,6 +2115,187 @@ mod tests {
             DEFAULT_CONSUMER_IDLE_TIMEOUT,
         )
         .with_immediate_steer(enabled)
+    }
+
+    #[cfg(unix)]
+    fn hooked_target(script: &str, policy: crate::config::OnFailure) -> Arc<MockDispatchTarget> {
+        let mut target = MockDispatchTarget::new();
+        target.pre_prompt = Some(crate::config::HookConfig {
+            script: None,
+            inline: Some(format!("#!/bin/sh\n{script}\n")),
+            url: None,
+            sha256: None,
+            timeout_seconds: 5,
+            on_failure: policy,
+        });
+        Arc::new(target)
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_dispatch(mock: &MockDispatchTarget) -> RecordedDispatch {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(call) = mock.calls().into_iter().next() {
+                    return call;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_prompt_steer_fallback_reuses_context_after_the_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = dir.path().join("calls");
+        let mock = hooked_target(
+            &format!("echo x >> '{}'\ncat", count.display()),
+            crate::config::OnFailure::Abort,
+        );
+        *mock.steer_err.lock().unwrap() = Some("offline".into());
+        let spool = Arc::new(QueueSpool::open_at(dir.path().join("spool.json")));
+        let d = steer_dispatcher(mock.clone(), true).with_spool(spool.clone());
+        d.in_flight.lock().unwrap().insert("mock:T".into());
+        let mut msg = make_msg("typed", 10);
+        let sender = msg.sender_json.clone();
+        msg.extra_blocks.push(ContentBlock::Text {
+            text: "voice".into(),
+        });
+        d.submit(
+            "mock:T".into(),
+            make_channel("T"),
+            Arc::new(MockChatAdapter),
+            msg,
+        )
+        .await
+        .unwrap();
+        let call = wait_for_dispatch(&mock).await;
+        assert_eq!(mock.steers(), vec![4]);
+        assert_eq!(std::fs::read_to_string(count).unwrap(), "x\n");
+        assert_eq!(spool.len(), 0);
+        assert_eq!(call.blocks.len(), 4);
+        assert!(
+            matches!(&call.blocks[0], ContentBlock::Text{text} if text == &format!("<sender_context>\n{sender}\n</sender_context>\n\n"))
+        );
+        assert!(
+            matches!(&call.blocks[1], ContentBlock::Text{text} if text.starts_with("<injected_context>") && text.contains(&sender) && !text.contains("typed"))
+        );
+        assert!(matches!(&call.blocks[2], ContentBlock::Text{text} if text == "voice"));
+        assert!(matches!(&call.blocks[3], ContentBlock::Text{text} if text == "typed"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_prompt_keeps_each_sender_with_its_own_context_in_order() {
+        let mock = hooked_target(
+            "read -r input\ncase \"$input\" in *first*) sleep 0.1; echo A;; *) echo B;; esac",
+            crate::config::OnFailure::Abort,
+        );
+        let d = steer_dispatcher(mock.clone(), false);
+        let run = |id: &str| {
+            let mut msg = make_msg(id, 10);
+            msg.sender_json = format!(r#"{{"sender_id":"{id}"}}"#);
+            d.submit(
+                "mock:T".into(),
+                make_channel("T"),
+                Arc::new(MockChatAdapter),
+                msg,
+            )
+        };
+        let (first, second) = tokio::join!(biased; run("first"), run("second"));
+        first.unwrap();
+        second.unwrap();
+        let blocks = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let blocks: Vec<_> = mock.calls().into_iter().flat_map(|c| c.blocks).collect();
+                if blocks.len() >= 6 {
+                    return blocks;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(blocks.len(), 6);
+        for (part, id, context) in [(&blocks[..3], "first", "A"), (&blocks[3..], "second", "B")] {
+            assert!(matches!(&part[0], ContentBlock::Text{text} if text.contains(id)));
+            assert!(
+                matches!(&part[1], ContentBlock::Text{text} if text.lines().any(|l| l == context))
+            );
+            assert!(matches!(&part[2], ContentBlock::Text{text} if text == id));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_prompt_failure_is_scoped_to_one_arrival() {
+        use crate::config::OnFailure;
+        for policy in [OnFailure::Warn, OnFailure::Abort] {
+            let mock = hooked_target("cat >/dev/null\necho discarded\nexit 1", policy);
+            let dir = tempfile::tempdir().unwrap();
+            let spool = Arc::new(QueueSpool::open_at(dir.path().join("spool.json")));
+            let d = steer_dispatcher(mock.clone(), false).with_spool(spool.clone());
+            let result = d
+                .submit(
+                    "mock:T".into(),
+                    make_channel("T"),
+                    Arc::new(MockChatAdapter),
+                    make_msg("hi", 1),
+                )
+                .await;
+            if policy == OnFailure::Abort {
+                assert!(matches!(result, Err(DispatchError::PrePromptFailed)));
+                assert!(mock.calls().is_empty());
+                assert!(d.per_thread.lock().unwrap().is_empty());
+            } else {
+                result.unwrap();
+                let call = wait_for_dispatch(&mock).await;
+                assert_eq!(call.blocks.len(), 2);
+                assert!(matches!(&call.blocks[1], ContentBlock::Text{text} if text == "hi"));
+            }
+            assert_eq!(spool.len(), 0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_prompt_cancellation_stops_pending_hooks_and_preserves_only_raw_replay() {
+        for shutdown in [false, true] {
+            let mock = hooked_target(
+                "cat >/dev/null\necho hidden\nsleep 30",
+                crate::config::OnFailure::Abort,
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let spool = Arc::new(QueueSpool::open_at(dir.path().join("spool.json")));
+            let d = steer_dispatcher(mock.clone(), true).with_spool(spool.clone());
+            let run = |text: &str| {
+                d.submit(
+                    "mock:T".into(),
+                    make_channel("T"),
+                    Arc::new(MockChatAdapter),
+                    make_msg(text, 1),
+                )
+            };
+            let mut first = Box::pin(run("first"));
+            let mut next = Box::pin(run("second"));
+            assert!(futures_util::poll!(&mut first).is_pending());
+            assert!(futures_util::poll!(&mut next).is_pending());
+            assert_eq!(spool.len(), 2);
+            assert!(spool.entries().iter().all(|e| e.extra_blocks.is_empty()));
+            if shutdown {
+                d.shutdown();
+            } else {
+                d.cancel_buffered_thread("mock", "T");
+            }
+            for result in [first.await, next.await] {
+                assert!(matches!(result, Err(DispatchError::Cancelled)));
+            }
+            assert_eq!(spool.len(), if shutdown { 2 } else { 0 });
+            assert!(mock.calls().is_empty());
+            assert!(mock.steers().is_empty());
+        }
     }
 
     // When immediate-steer is ON and a turn is in flight for the thread's session,
