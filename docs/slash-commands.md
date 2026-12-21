@@ -41,14 +41,19 @@ When the user picks an option, OpenAB sends `session/set_config_option` to the A
 | gemini | ❌ | ❌ |
 | cursor-agent | ❌ (tracking: #493) | ❌ |
 | copilot | ❌ (tracking: #496) | ❌ |
+| Session model adapter | Astra, Qwen, DeepSeek | ❌ |
 
 If the agent doesn't expose options, the user sees: `⚠️ No model options available. Start a conversation first by @mentioning the bot.`
 
 > **Note:** Discord Select Menus are limited to 25 items. If the agent returns more, only the first 25 are shown with a count of how many were truncated.
 
+MISAをセッションモデルアダプターで運用する場合は、会話を開始して同じスレッドまたはDMで `/models` を実行します。初回案内ではモデル選択を案内します。新規セッションや `/reset` 後は選び直してください。[導入方法と利用範囲](../tools/session-models/README.md)
+
 ### `/cancel`
 
 Sends a `session/cancel` JSON-RPC notification to the ACP backend. This aborts in-flight LLM requests and tool calls immediately — no need to wait for the current response to finish.
+
+セッションモデルアダプターでは、後から届いた回答の表示を抑止します。下流の処理は終了まで続く場合があります。
 
 ### `/reset`
 

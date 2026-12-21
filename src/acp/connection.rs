@@ -2133,3 +2133,51 @@ mod reader_loop_tests {
         handle.await.unwrap();
     }
 }
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+#[ignore = "requires OPENAB_SESSION_ADAPTER and an active OPENAB_SESSION_SOCKET"]
+async fn live_session_adapter_model_selection() {
+    let adapter = std::env::var("OPENAB_SESSION_ADAPTER").expect("set OPENAB_SESSION_ADAPTER");
+    assert!(std::path::Path::new(&adapter).is_absolute());
+    let socket = std::env::var("OPENAB_SESSION_SOCKET").expect("set OPENAB_SESSION_SOCKET");
+    let env = std::collections::HashMap::from([("OPENAB_SESSION_SOCKET".to_string(), socket)]);
+    let cwd = std::env::current_dir().unwrap();
+    let cwd = cwd.to_str().unwrap();
+    let mut connection = AcpConnection::spawn("node", &[adapter], cwd, &env, &[])
+        .await
+        .unwrap();
+    connection.initialize(false).await.unwrap();
+    let session_id = connection.session_new(cwd).await.unwrap();
+    let model_option = connection
+        .config_options
+        .iter()
+        .find(|option| option.category.as_deref() == Some("model"))
+        .expect("session reports a model option");
+    let config_id = model_option.id.clone();
+    let models = model_option
+        .options
+        .iter()
+        .map(|option| option.value.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(models, ["astra", "qwen", "deepseek"]);
+
+    for model in ["qwen", "deepseek", "astra"] {
+        // Require an ACP reply so the slash-command fallback cannot mask a failed selection.
+        let response = connection
+            .send_request(
+                "session/set_config_option",
+                Some(json!({ "sessionId": session_id, "configId": config_id, "value": model })),
+            )
+            .await
+            .unwrap();
+        let options =
+            parse_config_options(response.result.as_ref().expect("model selection result"));
+        let selected = options
+            .iter()
+            .find(|option| option.id == config_id)
+            .unwrap();
+        assert_eq!(selected.current_value, model);
+    }
+    connection.stop().await.unwrap();
+}
