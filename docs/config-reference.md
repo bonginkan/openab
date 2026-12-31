@@ -36,6 +36,7 @@ Discord adapter. Requires a Discord bot token.
 | `allowed_guilds` | string[] | `[]` | Discord server/guild IDs to allow. Only checked when `allow_all_guilds` resolves to false. |
 | `allow_all_channels` | bool \| omit | auto-detect | `true` = all channels; `false` = only `allowed_channels`. Omitted = inferred from list (non-empty → false, empty → true). |
 | `allowed_channels` | string[] | `[]` | Channel IDs to allow. Only checked when `allow_all_channels` resolves to false. |
+| `direct_reply_channels` | string[] | `[]` | IDs of allowed guild text channels where accepted messages receive replies in the channel without creating a thread. The bot uses one conversation session per configured channel. Existing admission rules apply. |
 | `allow_all_users` | bool \| omit | auto-detect | `true` = any user; `false` = only `allowed_users`. Omitted = inferred from list. |
 | `allowed_users` | string[] | `[]` | User IDs to allow. Only checked when `allow_all_users` resolves to false. |
 | `allow_bot_messages` | string | `"off"` | `"off"` — ignore all bot messages. `"mentions"` — only process bot messages that @mention this bot. `"all"` — process all bot messages (capped by `max_bot_turns`). |

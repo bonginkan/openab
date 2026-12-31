@@ -255,6 +255,7 @@ pub struct Handler {
     pub allow_all_users: bool,
     pub allowed_guilds: HashSet<u64>,
     pub allowed_channels: HashSet<u64>,
+    pub direct_reply_channels: HashSet<u64>,
     pub allowed_users: HashSet<u64>,
     pub stt_config: SttConfig,
     pub context_recovery: ContextRecoveryConfig,
@@ -939,8 +940,10 @@ impl EventHandler for Handler {
             "processing"
         );
 
-        let thread_channel = if in_thread || is_dm {
-            // DMs use the DM channel directly (no threads in DMs).
+        let direct_reply = !in_thread
+            && msg.guild_id.is_some()
+            && self.direct_reply_channels.contains(&channel_id);
+        let thread_channel = if should_skip_thread_creation(in_thread, is_dm, direct_reply) {
             ChannelRef {
                 platform: "discord".into(),
                 channel_id: msg.channel_id.get().to_string(),
@@ -959,7 +962,7 @@ impl EventHandler for Handler {
             }
         };
 
-        audit.set_thread_id((!is_dm).then(|| thread_channel.channel_id.clone()));
+        audit.set_thread_id((!is_dm && !direct_reply).then(|| thread_channel.channel_id.clone()));
 
         if !in_thread && !is_dm && thread_channel.parent_id.is_some() {
             // A top-level trigger that created/joined a thread makes this bot
@@ -2905,14 +2908,9 @@ fn should_process_dm(allow_dm: bool) -> bool {
     allow_dm
 }
 
-/// Pure decision function: should thread creation be skipped?
-/// Returns `true` when the message should reuse the current channel
-/// directly (existing thread or DM), `false` when a new thread should
-/// be created. Pins the invariant that DMs never call
-/// `get_or_create_thread()` — Discord DM channels cannot create threads.
-#[cfg(test)]
-fn should_skip_thread_creation(in_thread: bool, is_dm: bool) -> bool {
-    in_thread || is_dm
+/// Reuse the incoming destination for existing threads, DMs, and opted-in text channels.
+fn should_skip_thread_creation(in_thread: bool, is_dm: bool, direct_reply: bool) -> bool {
+    in_thread || is_dm || direct_reply
 }
 
 /// Pure decision function: should this message be processed or ignored?
@@ -4024,21 +4022,26 @@ mod tests {
     /// THEN:  skip thread creation (use DM channel directly)
     #[test]
     fn dm_skips_thread_creation() {
-        assert!(should_skip_thread_creation(false, true));
+        assert!(should_skip_thread_creation(false, true, false));
     }
 
     /// GIVEN: already in a thread, not a DM
     /// THEN:  skip thread creation (reuse existing thread)
     #[test]
     fn existing_thread_skips_thread_creation() {
-        assert!(should_skip_thread_creation(true, false));
+        assert!(should_skip_thread_creation(true, false, false));
     }
 
     /// GIVEN: not in a thread, not a DM (normal channel message)
     /// THEN:  do NOT skip — create a new thread
     #[test]
     fn normal_channel_creates_thread() {
-        assert!(!should_skip_thread_creation(false, false));
+        assert!(!should_skip_thread_creation(false, false, false));
+    }
+
+    #[test]
+    fn direct_reply_channel_skips_thread_creation() {
+        assert!(should_skip_thread_creation(false, false, true));
     }
 
     // --- WarnAndStop dedup tests (#530) ---
