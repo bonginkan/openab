@@ -123,10 +123,10 @@ If you only want to accept messages from specific bots (e.g. your own deploy bot
 ```toml
 [discord]
 allow_bot_messages = "mentions"
-trusted_bot_ids = ["123456789012345678"]  # only this bot's messages pass through
+trusted_bot_ids = ["123456789012345678"]  # explicit bot trust
 ```
 
-When `trusted_bot_ids` is empty (default), any bot can pass through (subject to the mode check). When set, only listed bots are accepted — all others are silently ignored.
+Discord accepts listed bot IDs and bots sharing a configured [trust role](discord.md#trusted_bot_role_ids) with the receiver. When both lists are empty, any bot can pass the trust gate, subject to the message mode.
 
 When multiple local Agent configs share the same trust boundary, use one
 fail-closed registry instead of copying the list:

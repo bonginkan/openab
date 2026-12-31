@@ -78,7 +78,8 @@ allowed_channels = ["123456789"]      # channel ID allowlist (empty = all)
 allowed_users = ["987654321"]         # user ID allowlist (empty = all)
 allow_bot_messages = "off"            # off | mentions | all
 allow_user_messages = "involved"      # involved | mentions
-trusted_bot_ids = []                  # bot user IDs allowed through (empty = any)
+trusted_bot_ids = []                  # explicit bot user IDs (both trust lists empty = any)
+trusted_bot_role_ids = []             # shared guild roles for bot trust
 ```
 
 ### `allowed_guilds`
@@ -138,15 +139,29 @@ Controls whether the bot requires @mention in threads.
 - **`mentions`** — Strict control. Every message must explicitly @mention the bot. Best for high-traffic channels where accidental triggers are a concern.
 - **`multibot-mentions`** — Multi-bot setup. Natural conversation in single-bot threads, explicit @mention control in multi-bot threads. Recommended for most multi-bot deployments.
 
+### `trusted_bot_role_ids`
+
+Set the same role ID on each participating receiver. A bot then trusts messages
+from other bots when both share that role in the message's server. Role changes
+take effect for new messages without restarting. Explicitly trusted bot IDs
+continue to pass the trust gate. Server, channel, mention, and loop controls
+still apply.
+
+```toml
+[discord]
+allow_bot_messages = "mentions"
+trusted_bot_role_ids = ["123456789012345678"]
+```
+
 ### `trusted_bot_ids`
 
 When `allow_bot_messages` is `"mentions"` or `"all"`, you can restrict which bots are allowed through:
 
 ```toml
-trusted_bot_ids = ["123456789012345678"]  # only this bot's messages pass through
+trusted_bot_ids = ["123456789012345678"]  # explicit bot trust
 ```
 
-Empty (default) = any bot can pass through (subject to the mode check).
+When both bot ID and role lists are empty, any bot can pass the trust gate.
 
 For several local Agent configs, keep one newline-delimited registry and load it
 from every config:

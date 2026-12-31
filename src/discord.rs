@@ -26,7 +26,7 @@ use serenity::model::application::{
 };
 use serenity::model::channel::{AutoArchiveDuration, Message, MessageType, ReactionType};
 use serenity::model::gateway::Ready;
-use serenity::model::id::{ChannelId, MessageId, UserId};
+use serenity::model::id::{ChannelId, GuildId, MessageId, RoleId, UserId};
 use serenity::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -262,6 +262,7 @@ pub struct Handler {
     pub adapter: OnceLock<Arc<dyn ChatAdapter>>,
     pub allow_bot_messages: AllowBots,
     pub trusted_bot_ids: HashSet<u64>,
+    pub trusted_bot_role_ids: HashSet<u64>,
     pub allow_user_messages: AllowUsers,
     /// Role IDs that trigger the bot (same as direct @mention).
     pub allowed_role_ids: HashSet<u64>,
@@ -295,6 +296,37 @@ pub struct Handler {
 impl Handler {
     fn guild_allowed(&self, guild_id: Option<u64>) -> bool {
         is_allowed_guild(self.allow_all_guilds, &self.allowed_guilds, guild_id)
+    }
+
+    async fn bot_sender_allowed(&self, http: &Http, msg: &Message, bot_id: UserId) -> bool {
+        if (self.trusted_bot_ids.is_empty() && self.trusted_bot_role_ids.is_empty())
+            || self.trusted_bot_ids.contains(&msg.author.id.get())
+        {
+            return true;
+        }
+
+        let (Some(guild_id), Some(sender)) = (msg.guild_id, msg.member.as_ref()) else {
+            return false;
+        };
+        let sender_roles = trusted_roles_for_sender(
+            guild_id,
+            msg.webhook_id.is_some(),
+            &sender.roles,
+            &self.trusted_bot_role_ids,
+        );
+        if sender_roles.is_empty() {
+            return false;
+        }
+
+        // Use current membership so a receiver role change needs no restart.
+        http.get_member(guild_id, bot_id)
+            .await
+            .is_ok_and(|receiver| {
+                receiver
+                    .roles
+                    .iter()
+                    .any(|role| sender_roles.contains(role))
+            })
     }
 
     async fn reject_disallowed_guild_interaction(
@@ -405,6 +437,23 @@ impl Handler {
 
         (involved, other_bot_present)
     }
+}
+
+fn trusted_roles_for_sender(
+    guild_id: GuildId,
+    is_webhook: bool,
+    sender_roles: &[RoleId],
+    trusted_role_ids: &HashSet<u64>,
+) -> Vec<RoleId> {
+    if is_webhook {
+        return Vec::new();
+    }
+
+    sender_roles
+        .iter()
+        .copied()
+        .filter(|role| role.get() != guild_id.get() && trusted_role_ids.contains(&role.get()))
+        .collect()
 }
 
 #[serenity::async_trait]
@@ -643,10 +692,8 @@ impl EventHandler for Handler {
                 }
             }
 
-            if !self.trusted_bot_ids.is_empty()
-                && !self.trusted_bot_ids.contains(&msg.author.id.get())
-            {
-                tracing::debug!(bot_id = %msg.author.id, "bot not in trusted_bot_ids, ignoring");
+            if !self.bot_sender_allowed(&ctx.http, &msg, bot_id).await {
+                tracing::debug!(bot_id = %msg.author.id, "sender is not a trusted bot, ignoring");
                 audit.finish(IngressDecision::BotUntrusted);
                 return;
             }
@@ -2871,7 +2918,7 @@ async fn references_bot_message(ctx: &Context, msg: &Message, bot_id: UserId) ->
 }
 
 /// Returns `true` if the author should be denied by the user allowlist.
-/// Bot authors skip this check — they are gated by `allow_bot_messages` + `trusted_bot_ids`.
+/// Bot authors skip this check — they are gated by `allow_bot_messages` and bot trust.
 fn is_denied_user(
     is_bot: bool,
     allow_all_users: bool,
@@ -2973,6 +3020,21 @@ mod tests {
     use crate::bot_turns::{
         TurnResult, BOT_TURN_LIMIT_WARNING_PREFIX, DEFAULT_WINDOW, HARD_BOT_TURN_LIMIT,
     };
+
+    #[test]
+    fn role_trust_excludes_webhooks_everyone_and_unconfigured_roles() {
+        let guild = GuildId::new(1);
+        let team = RoleId::new(2);
+        let roles = [RoleId::new(1), team, RoleId::new(3)];
+        let trusted = HashSet::from([1, 2]);
+
+        assert_eq!(
+            trusted_roles_for_sender(guild, false, &roles, &trusted),
+            vec![team]
+        );
+        assert!(trusted_roles_for_sender(guild, true, &roles, &trusted).is_empty());
+        assert!(trusted_roles_for_sender(guild, false, &[roles[0], roles[2]], &trusted).is_empty());
+    }
 
     // --- /reset tests ---
 

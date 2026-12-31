@@ -369,13 +369,16 @@ pub struct DiscordConfig {
     pub allowed_users: Vec<String>,
     #[serde(default)]
     pub allow_bot_messages: AllowBots,
-    /// When non-empty, only bot messages from these IDs pass the bot gate.
-    /// Combines with `allow_bot_messages`: the mode check runs first, then
-    /// the allowlist filters further. Empty = allow any bot (mode permitting).
+    /// Explicit bot IDs that pass the trust gate after the message mode check.
+    /// If both ID and role lists are empty, any bot passes the trust gate.
     /// Only relevant when `allow_bot_messages` is `"mentions"` or `"all"`;
     /// ignored when `"off"` since all bot messages are rejected before this check.
     #[serde(default)]
     pub trusted_bot_ids: Vec<String>,
+    /// Guild role IDs that allow member bots to receive each other's messages.
+    /// Both bots must share the configured role in the message's guild.
+    #[serde(default)]
+    pub trusted_bot_role_ids: Vec<String>,
     /// Optional newline-delimited Discord bot ID registry. Relative paths are
     /// resolved from the local config file. Entries are merged with
     /// `trusted_bot_ids`; blank lines and `#` comments are ignored.

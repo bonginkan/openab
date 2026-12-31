@@ -39,7 +39,8 @@ Discord adapter. Requires a Discord bot token.
 | `allow_all_users` | bool \| omit | auto-detect | `true` = any user; `false` = only `allowed_users`. Omitted = inferred from list. |
 | `allowed_users` | string[] | `[]` | User IDs to allow. Only checked when `allow_all_users` resolves to false. |
 | `allow_bot_messages` | string | `"off"` | `"off"` — ignore all bot messages. `"mentions"` — only process bot messages that @mention this bot. `"all"` — process all bot messages (capped by `max_bot_turns`). |
-| `trusted_bot_ids` | string[] | `[]` | When non-empty, only these bot IDs pass the bot gate. Empty = any bot (mode permitting). Ignored when `allow_bot_messages = "off"`. |
+| `trusted_bot_ids` | string[] | `[]` | Explicit bot IDs that pass the bot trust gate. If both the ID and role lists are empty, any bot passes this gate. |
+| `trusted_bot_role_ids` | string[] | `[]` | A sender and receiving bot sharing a configured role in the message's guild pass the same gate. Membership is checked per message. Webhooks and `@everyone` cannot qualify by role. |
 | `trusted_bot_ids_file` | string \| omit | omitted | Local newline-delimited bot ID registry. Relative paths resolve from the config file. Entries merge with `trusted_bot_ids`; missing, empty, or invalid registries fail startup. Unsupported for remote config URLs. |
 | `trusted_bot_ids_url` | string \| omit | omitted | HTTPS endpoint returning a newline-delimited registered-Agent ID projection. Entries merge with static/file exception IDs. Fetch, HTTP, size, UTF-8, empty, or ID validation failure stops startup. Read at process startup; restart after registry changes. |
 | `trusted_bot_ids_url_bearer_token` | string \| omit | omitted | Bearer token for `trusted_bot_ids_url`. Required when the URL is set and bot messages are enabled. Use environment expansion such as `${AGENT_TRUST_REGISTRY_SECRET}`. |
