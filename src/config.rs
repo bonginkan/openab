@@ -365,6 +365,9 @@ pub struct DiscordConfig {
     pub allow_all_users: Option<bool>,
     #[serde(default)]
     pub allowed_channels: Vec<String>,
+    /// Guild text channel IDs where accepted messages are answered directly.
+    #[serde(default)]
+    pub direct_reply_channels: Vec<String>,
     #[serde(default)]
     pub allowed_users: Vec<String>,
     #[serde(default)]
@@ -1134,6 +1137,7 @@ command = "echo"
         let cfg = parse_config(MINIMAL_TOML, "test").unwrap();
         let discord = cfg.discord.unwrap();
         assert_eq!(discord.bot_token, "test-token");
+        assert!(discord.direct_reply_channels.is_empty());
         assert!(discord.allowed_guilds.is_empty());
         assert!(discord.allow_all_guilds.is_none());
         assert!(resolve_allow_all(
@@ -1195,6 +1199,20 @@ command = "echo"
 "#;
         let error = parse_config(toml, "test").unwrap_err().to_string();
         assert!(error.contains("max_total_chars must be >= max_message_chars"));
+    }
+
+    #[test]
+    fn parse_discord_direct_reply_channels() {
+        let toml = r#"
+[discord]
+bot_token = "test-token"
+direct_reply_channels = ["1234567890"]
+
+[agent]
+command = "echo"
+"#;
+        let cfg = parse_config(toml, "test").unwrap();
+        assert_eq!(cfg.discord.unwrap().direct_reply_channels, ["1234567890"]);
     }
 
     #[test]

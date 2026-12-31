@@ -430,6 +430,10 @@ async fn main() -> anyhow::Result<()> {
         if !allow_all_channels && allowed_channels.is_empty() {
             warn!("allow_all_channels=false with empty allowed_channels for Discord — bot will deny all channels");
         }
+        let direct_reply_channels = parse_id_set(
+            &discord_cfg.direct_reply_channels,
+            "discord.direct_reply_channels",
+        )?;
         let allowed_users = parse_id_set(&discord_cfg.allowed_users, "discord.allowed_users")?;
         let trusted_bot_ids =
             parse_id_set(&discord_cfg.trusted_bot_ids, "discord.trusted_bot_ids")?;
@@ -512,6 +516,7 @@ async fn main() -> anyhow::Result<()> {
             allow_all_users,
             allowed_guilds,
             allowed_channels,
+            direct_reply_channels,
             allowed_users,
             stt_config: cfg.stt.clone(),
             context_recovery: discord_cfg.context_recovery.clone(),
